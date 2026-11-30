@@ -29,7 +29,9 @@ class QuizGameTests(unittest.TestCase):
             self.game.run()
         return output.getvalue()
 
-    def test_order_scoring_retry_and_second_game(self):
+    # 미리 준비한 답변을 사용하는 기존 테스트에서는 파일 순서대로 출제합니다.
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_order_scoring_retry_and_second_game(self, _shuffle):
         quizzes = self.data['quizzes']
         answers = [str(q['answer_number']) for q in quizzes]
         wrong = [str(q['answer_number'] % 4 + 1) for q in quizzes]
@@ -44,7 +46,54 @@ class QuizGameTests(unittest.TestCase):
         self.assertIn('1회: 100점 / 100점 만점 (전체 10문제)', text)
         self.assertIn('2회: 0점 / 100점 만점 (전체 10문제)', text)
 
-    def test_add_preserves_existing_data_and_can_play_new_question(self):
+    def test_each_game_shuffles_all_questions_and_preserves_scores_and_data(self):
+        first, second, third = [self.data['quizzes'][index] for index in (0, 1, 4)]
+        original_quizzes = [first, second, third]
+        self.path.write_text(json.dumps({'quizzes': original_quizzes}), encoding='utf-8')
+        orders = [(2, 0, 1), (1, 2, 0)]
+        shuffle_orders = iter(orders)
+
+        def shuffle_in_place(quizzes):
+            self.assertEqual(quizzes, original_quizzes)
+            quizzes[:] = [quizzes[index] for index in next(shuffle_orders)]
+
+        answers = {
+            first['question']: [str(first['answer_number'])],
+            second['question']: ['?', str(second['answer_number'])],
+            third['question']: [str(third['answer_number'] % 4 + 1)],
+        }
+        question_texts = {quiz['question'] for quiz in original_quizzes}
+        with patch('quiz_game.random.shuffle', side_effect=shuffle_in_place) as shuffle:
+            for game_number, order in enumerate(orders, 1):
+                expected_quizzes = [original_quizzes[index] for index in order]
+                inputs = ['1']
+                for quiz in expected_quizzes:
+                    inputs.extend(answers[quiz['question']])
+                text = self.run_menu(inputs + ['5'])
+
+                self.assertEqual(shuffle.call_count, game_number)
+                self.assertEqual(
+                    [line for line in text.splitlines() if line in question_texts],
+                    [quiz['question'] for quiz in expected_quizzes],
+                )
+                for quiz in expected_quizzes:
+                    choices = [f"{number}. {choice}"
+                               for number, choice in enumerate(quiz['choices'], 1)]
+                    self.assertIn('\n'.join([quiz['question'], *choices]) + '\n', text)
+                self.assertEqual(text.count(f"힌트: {second['hint']}"), 1)
+                self.assertEqual(text.count('정답입니다!'), 2)
+                self.assertIn(f"정답은 '{third['answer']}'입니다.", text)
+                self.assertIn('힌트를 사용하여 이번 문제는 5점', text)
+                self.assertIn('최종 점수: 15점 / 30점 만점 (전체 3문제)', text)
+
+                saved = json.loads(self.path.read_text(encoding='utf-8'))
+                self.assertEqual(saved['quizzes'], original_quizzes)
+                self.assertEqual(saved['scores'], [[15, 3]] * game_number)
+
+        self.assertEqual(QuizGame(self.path).scores, [(15, 3), (15, 3)])
+
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_add_preserves_existing_data_and_can_play_new_question(self, _shuffle):
         self.data['high_score'] = 99
         self.data['other'] = {'keep': True}
         self.path.write_text(json.dumps(self.data), encoding='utf-8')
@@ -78,7 +127,8 @@ class QuizGameTests(unittest.TestCase):
                 if payload is not None:
                     self.assertEqual(self.path.read_bytes(), payload)
 
-    def test_hints_keep_question_order_and_scoring(self):
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_hints_keep_question_order_and_scoring(self, _shuffle):
         quizzes = self.data['quizzes']
         original = self.path.read_bytes()
         inputs = ['1']
@@ -95,7 +145,8 @@ class QuizGameTests(unittest.TestCase):
             self.assertEqual(text.count(f"힌트: {quiz['hint']}"), 2)
         self.assertEqual(json.loads(self.path.read_text())['quizzes'], self.data['quizzes'])
 
-    def test_missing_and_null_hints_allow_answer_retry(self):
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_missing_and_null_hints_allow_answer_retry(self, _shuffle):
         quizzes = self.data['quizzes']
         quizzes[0].pop('hint', None)
         quizzes[1]['hint'] = None
@@ -158,7 +209,8 @@ class QuizGameTests(unittest.TestCase):
         self.assertIn('힌트: 선지자입니다.', text)
         self.assertEqual(self.game.scores, [(0, 1), (10, 1)])
 
-    def test_subjective_missing_and_null_hints_keep_order_and_score(self):
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_subjective_missing_and_null_hints_keep_order_and_score(self, _shuffle):
         quizzes = [
             {'question': '첫 번째 주관식', 'answer': 'Holy Spirit'},
             {'question': '두 번째 주관식', 'answer': '창세기', 'hint': None},
@@ -234,7 +286,8 @@ class QuizGameTests(unittest.TestCase):
                         self.assertEqual(saved['quizzes'], [question, question])
                         self.assertEqual(saved['scores'], [[expected, 2]])
 
-    def test_scores_persist_and_highest_is_shown_after_restart(self):
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_scores_persist_and_highest_is_shown_after_restart(self, _shuffle):
         self.data['other'] = {'keep': True}
         self.data['scores'] = [[2, 10]]
         self.path.write_text(json.dumps(self.data), encoding='utf-8')
@@ -250,7 +303,8 @@ class QuizGameTests(unittest.TestCase):
         self.assertIn('최고 점수: 100점 / 100점 만점 (총 10문제)', text)
         self.assertIn('1회: 20점 / 100점 만점 (전체 10문제)', text)
 
-    def test_full_score_uses_actual_question_count(self):
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_full_score_uses_actual_question_count(self, _shuffle):
         for count in (5, 10):
             with self.subTest(count=count):
                 data = dict(self.data, quizzes=self.data['quizzes'][:count])
@@ -323,7 +377,8 @@ class QuizGameTests(unittest.TestCase):
                 if payload is not None:
                     self.assertEqual(self.path.read_bytes(), payload)
 
-    def test_score_save_failure_preserves_file_and_current_result(self):
+    @patch('quiz_game.random.shuffle', return_value=None)
+    def test_score_save_failure_preserves_file_and_current_result(self, _shuffle):
         original = self.path.read_bytes()
         answers = [str(q['answer_number']) for q in self.data['quizzes']]
         with patch.object(Path, 'replace', side_effect=OSError('저장 실패')):

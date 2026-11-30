@@ -1,6 +1,7 @@
 """메뉴와 문제 파일, 게임 진행을 관리하는 모듈입니다."""
 
 import json
+import random
 from contextlib import contextmanager
 import tempfile
 from pathlib import Path
@@ -155,13 +156,14 @@ class QuizGame:
         return quizzes
 
     def play_game(self):
-        """문제를 순서대로 한 번씩 출제하고 완료한 점수를 기록합니다."""
+        """문제 순서를 무작위로 섞어 한 번씩 출제하고 완료한 점수를 기록합니다."""
         try:
             quizzes = self.load_quizzes()
         except (OSError, UnicodeError, ValueError) as error:
             print(f'퀴즈 데이터를 불러올 수 없습니다: {error}')
             return
 
+        random.shuffle(quizzes)
         score = 0
 
         print("✨ 부모님을 위한 따뜻한 성경 퀴즈 ✨")
