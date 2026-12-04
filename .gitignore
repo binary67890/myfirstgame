@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Quiz database and initialization files
+/data/quiz.db
+/data/quiz.db-journal
+/data/quiz.db-wal
+/data/quiz.db-shm
+.quiz-db-init-*/
