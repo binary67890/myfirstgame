@@ -301,6 +301,18 @@ class QuizRepository:
         """모든 문제를 ID 순서로 반환합니다."""
         return self._read_questions()
 
+    def list_reference_chapters(self) -> list[dict]:
+        """참조 등록에 사용할 책과 장의 목록을 읽습니다."""
+        with closing(self._connect(read_only=True)) as connection:
+            rows = connection.execute(
+                """
+                SELECT b.id AS book_id, b.name AS book_name, c.chapter_number, c.last_verse_number
+                FROM bible_books AS b JOIN bible_chapters AS c ON c.book_id = b.id
+                ORDER BY b.id, c.chapter_number
+                """
+            )
+            return [dict(row) for row in rows]
+
     def list_published_questions(self) -> list[dict]:
         """공통 데이터 검증을 통과한 공개 문제만 ID 순서로 반환합니다."""
         return self._read_questions(published_only=True)
