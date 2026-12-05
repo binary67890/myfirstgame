@@ -40,6 +40,22 @@ class QuizRepository:
         explanation: str | None = None,
     ) -> int:
         """문제와 선택지 4개를 draft로 저장하고 문제 ID를 반환합니다."""
+        self._validate_question(
+            question, choices, answer_number, question_id=question_id,
+            difficulty=difficulty, hint=hint, explanation=explanation,
+        )
+        # 첫 INSERT에서 트랜잭션이 시작되고, with 블록이 커밋 또는 롤백합니다.
+        with closing(self._connect()) as connection, connection:
+            return self._insert_question(
+                connection, question, choices, answer_number, question_id=question_id,
+                difficulty=difficulty, hint=hint, explanation=explanation,
+            )
+
+    @staticmethod
+    def _validate_question(
+        question, choices, answer_number, *, question_id=None,
+        difficulty=None, hint=None, explanation=None,
+    ):
         if not isinstance(question, str) or not question.strip():
             raise ValueError("문제는 비어 있지 않은 문자열이어야 합니다.")
         if not isinstance(choices, list) or len(choices) != 4:
@@ -51,7 +67,7 @@ class QuizRepository:
         if type(answer_number) is not int or not 1 <= answer_number <= 4:
             raise ValueError("정답 번호는 1부터 4 사이의 정수여야 합니다.")
         if question_id is not None:
-            self._validate_question_id(question_id)
+            QuizRepository._validate_question_id(question_id)
         if difficulty is not None and (
             not isinstance(difficulty, str) or difficulty not in ("초급", "중급", "고급")
         ):
@@ -60,26 +76,30 @@ class QuizRepository:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{field}는 문자열 또는 None이어야 합니다.")
 
-        # 첫 INSERT에서 트랜잭션이 시작되고, with 블록이 커밋 또는 롤백합니다.
-        with closing(self._connect()) as connection, connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO questions (id, question, difficulty, hint, explanation, review_status)
-                VALUES (?, ?, ?, ?, ?, 'draft')
-                """,
-                (question_id, question, difficulty, hint, explanation),
-            )
-            saved_id = cursor.lastrowid
-            connection.executemany(
-                """
-                INSERT INTO choices (question_id, choice_text, is_correct, display_order)
-                VALUES (?, ?, ?, ?)
-                """,
-                [
-                    (saved_id, text, int(order == answer_number), order)
-                    for order, text in enumerate(choices, start=1)
-                ],
-            )
+    @staticmethod
+    def _insert_question(
+        connection, question, choices, answer_number, *, question_id=None,
+        difficulty=None, hint=None, explanation=None,
+    ):
+        """검증된 문제를 호출자가 관리하는 트랜잭션에 추가합니다."""
+        cursor = connection.execute(
+            """
+            INSERT INTO questions (id, question, difficulty, hint, explanation, review_status)
+            VALUES (?, ?, ?, ?, ?, 'draft')
+            """,
+            (question_id, question, difficulty, hint, explanation),
+        )
+        saved_id = cursor.lastrowid
+        connection.executemany(
+            """
+            INSERT INTO choices (question_id, choice_text, is_correct, display_order)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                (saved_id, text, int(order == answer_number), order)
+                for order, text in enumerate(choices, start=1)
+            ],
+        )
         return saved_id
 
     @staticmethod
@@ -104,20 +124,28 @@ class QuizRepository:
     def _read_questions(
         self, *, question_id: int | None = None, published_only: bool = False
     ) -> list[dict]:
-        # 한 쿼리에서 문제와 선택지를 함께 읽어 같은 시점의 데이터를 반환합니다.
         with closing(self._connect(read_only=True)) as connection:
-            rows = connection.execute(
-                """
-                SELECT q.id, q.question, q.difficulty, q.hint, q.explanation,
-                       q.review_status, c.choice_text, c.is_correct, c.display_order
-                FROM questions AS q
-                LEFT JOIN choices AS c ON c.question_id = q.id
-                WHERE (? IS NULL OR q.id = ?)
-                  AND (? = 0 OR q.review_status = 'published')
-                ORDER BY q.id, c.display_order
-                """,
-                (question_id, question_id, int(published_only)),
-            ).fetchall()
+            return self._select_questions(
+                connection, question_id=question_id, published_only=published_only,
+            )
+
+    @staticmethod
+    def _select_questions(
+        connection, *, question_id: int | None = None, published_only: bool = False
+    ) -> list[dict]:
+        # 같은 연결에서 문제와 선택지를 읽어 아직 커밋하지 않은 데이터도 확인합니다.
+        rows = connection.execute(
+            """
+            SELECT q.id, q.question, q.difficulty, q.hint, q.explanation,
+                   q.review_status, c.choice_text, c.is_correct, c.display_order
+            FROM questions AS q
+            LEFT JOIN choices AS c ON c.question_id = q.id
+            WHERE (? IS NULL OR q.id = ?)
+              AND (? = 0 OR q.review_status = 'published')
+            ORDER BY q.id, c.display_order
+            """,
+            (question_id, question_id, int(published_only)),
+        ).fetchall()
 
         questions = []
         for _, group in groupby(rows, key=lambda row: row["id"]):
