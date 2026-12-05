@@ -2,14 +2,83 @@
 
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
+from typing import NamedTuple
 
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATABASE = ROOT / "data" / "quiz.db"
 DIFFICULTIES = ("초급", "중급", "고급")
 PUBLIC_FIELDS = ("id", "question", "difficulty", "hint", "explanation", "review_status")
+REVIEW_FIELDS = (*PUBLIC_FIELDS, "created_at", "updated_at", "reference_exception_reason")
+REVIEW_TRANSITIONS = {
+    ("draft", "reviewed"), ("reviewed", "published"), ("draft", "published"),
+    ("reviewed", "draft"), ("published", "reviewed"),
+}
+
+
+class ReviewChoice(NamedTuple):
+    choice_id: int
+    choice_text: str
+    display_order: int
+    is_correct: int
+
+
+class ReviewReference(NamedTuple):
+    id: int
+    book_id: int
+    chapter_number: int
+    verse_start: int
+    verse_end: int
+    is_primary: int
+    matched_book_id: int | None
+    book_name: str | None
+    book_abbreviation: str | None
+    book_testament: str | None
+    book_category: str | None
+    book_chapter_count: int | None
+    last_verse_number: int | None
+    valid: bool
+
+
+class ReviewSnapshot(NamedTuple):
+    id: int
+    question: str
+    difficulty: str | None
+    hint: str | None
+    explanation: str | None
+    review_status: str
+    created_at: str
+    updated_at: str
+    reference_exception_reason: str | None
+    choices: tuple[ReviewChoice, ...]
+    references: tuple[ReviewReference, ...]
+
+
+class QuestionNotFoundError(LookupError):
+    """상태를 변경할 문제가 존재하지 않습니다."""
+
+
+class StaleReviewSnapshotError(ValueError):
+    """검토한 스냅샷과 현재 데이터가 다릅니다."""
+
+
+class InvalidReviewTransitionError(ValueError):
+    """현재 상태에서 요청한 전환이 허용되지 않습니다."""
+
+
+class ReviewConfirmationError(ValueError):
+    """검토 또는 공개에 필요한 명시적 확인이 누락되었습니다."""
+
+
+class ReviewValidationError(ValueError):
+    """검토 및 공개에 필요한 데이터 조건을 충족하지 않습니다."""
+
+    def __init__(self, errors):
+        self.errors = tuple(errors)
+        super().__init__(" ".join(self.errors))
 
 
 def _is_nonblank_text(value):
@@ -142,6 +211,108 @@ class QuizRepository:
             errors = self._review_errors(questions[0])
             return {"valid": not errors, "errors": errors}
 
+    def get_review_snapshot(self, question_id: int) -> ReviewSnapshot | None:
+        """한 읽기 트랜잭션에서 변경 불가능한 검토용 스냅샷을 만듭니다."""
+        self._validate_question_id(question_id)
+        with closing(self._connect(read_only=True)) as connection, connection:
+            connection.execute("BEGIN")
+            questions = self._select_question_data(connection, question_id=question_id)
+            return self._review_snapshot(questions[0]) if questions else None
+
+    def mark_reviewed(
+        self, question_id: int, expected_snapshot: ReviewSnapshot, *, review_confirmed: bool = False,
+    ) -> None:
+        """초안을 검토 완료 상태로 전환합니다."""
+        self._transition_question(
+            question_id, expected_snapshot, "draft", "reviewed", review_confirmed=review_confirmed,
+        )
+
+    def publish_question(
+        self, question_id: int, expected_snapshot: ReviewSnapshot, *, publish_confirmed: bool = False,
+    ) -> None:
+        """검토 완료 문제를 공개합니다."""
+        self._transition_question(
+            question_id, expected_snapshot, "reviewed", "published",
+            publish_confirmed=publish_confirmed,
+        )
+
+    def review_and_publish_question(
+        self, question_id: int, expected_snapshot: ReviewSnapshot, *,
+        review_confirmed: bool = False, publish_confirmed: bool = False,
+    ) -> None:
+        """초안을 검토 완료와 동시에 공개합니다."""
+        self._transition_question(
+            question_id, expected_snapshot, "draft", "published",
+            review_confirmed=review_confirmed, publish_confirmed=publish_confirmed,
+        )
+
+    def cancel_review(self, question_id: int, expected_snapshot: ReviewSnapshot) -> None:
+        """검토 완료 문제를 초안으로 돌립니다."""
+        self._transition_question(question_id, expected_snapshot, "reviewed", "draft")
+
+    def unpublish_question(self, question_id: int, expected_snapshot: ReviewSnapshot) -> None:
+        """공개 문제를 검토 완료 상태로 돌립니다."""
+        self._transition_question(question_id, expected_snapshot, "published", "reviewed")
+
+    def _transition_question(
+        self, question_id, expected_snapshot, source, target, *,
+        review_confirmed=False, publish_confirmed=False,
+    ):
+        self._validate_question_id(question_id)
+        if type(expected_snapshot) is not ReviewSnapshot or expected_snapshot.id != question_id:
+            raise ValueError("같은 문제의 검토용 스냅샷이 필요합니다.")
+
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            questions = self._select_question_data(connection, question_id=question_id)
+            if not questions:
+                raise QuestionNotFoundError(f"문제 ID {question_id}가 존재하지 않습니다.")
+            question = questions[0]
+            current = self._review_snapshot(question)
+            if current != expected_snapshot:
+                raise StaleReviewSnapshotError("문제가 변경되었습니다. 최신 내용을 다시 확인해 주세요.")
+            if current.review_status != source or (source, target) not in REVIEW_TRANSITIONS:
+                raise InvalidReviewTransitionError(
+                    f"현재 상태 {current.review_status}에서 요청한 {target} 전환은 허용되지 않습니다."
+                )
+
+            if source == "draft" and review_confirmed is not True:
+                raise ReviewConfirmationError("검토 완료를 명시적으로 확인해야 합니다.")
+            if target == "published" and publish_confirmed is not True:
+                raise ReviewConfirmationError("공개 승인을 명시적으로 확인해야 합니다.")
+            if source == "draft" or target == "published":
+                errors = self._review_errors(question)
+                if errors:
+                    raise ReviewValidationError(errors)
+
+            now = datetime.now(timezone.utc)
+            updated_at = now.strftime("%Y-%m-%d %H:%M:%S.%f")
+            if updated_at == current.updated_at:
+                updated_at = (now + timedelta(microseconds=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
+            cursor = connection.execute(
+                "UPDATE questions SET review_status = ?, updated_at = ? WHERE id = ? AND review_status = ?",
+                (target, updated_at, question_id, source),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("상태를 변경한 문제 행이 정확히 한 개여야 합니다.")
+
+    @staticmethod
+    def _review_snapshot(question):
+        choices = tuple(
+            ReviewChoice(**{field: row[field] for field in ReviewChoice._fields})
+            for row in question["choices"]
+        )
+        references = tuple(
+            ReviewReference(
+                **{field: row[field] for field in ReviewReference._fields if field != "valid"},
+                valid=_reference_error(row) is None,
+            )
+            for row in question["references"]
+        )
+        return ReviewSnapshot(
+            **{field: question[field] for field in REVIEW_FIELDS}, choices=choices, references=references,
+        )
+
     def _read_questions(
         self, *, question_id: int | None = None, published_only: bool = False
     ) -> list[dict]:
@@ -182,7 +353,7 @@ class QuizRepository:
         fields = PUBLIC_FIELDS
         review_columns = ""
         if include_references:
-            fields += ("created_at", "updated_at", "reference_exception_reason")
+            fields = REVIEW_FIELDS
             review_columns = "q.created_at, q.updated_at, q.reference_exception_reason,"
         rows = connection.execute(
             f"""
@@ -209,7 +380,10 @@ class QuizRepository:
         if include_references and questions:
             references = connection.execute(
                 """
-                SELECT r.*, b.id AS matched_book_id, bc.last_verse_number
+                SELECT r.*, b.id AS matched_book_id, b.name AS book_name,
+                       b.abbreviation AS book_abbreviation, b.testament AS book_testament,
+                       b.category AS book_category, b.chapter_count AS book_chapter_count,
+                       bc.last_verse_number
                 FROM question_references AS r
                 JOIN questions AS q ON q.id = r.question_id
                 LEFT JOIN bible_books AS b ON b.id = r.book_id
@@ -256,9 +430,16 @@ class QuizRepository:
         if not question["references"] and not _is_nonblank_text(reason):
             errors.append("성경 참조 구절 또는 유효한 참조 예외 사유가 필요합니다.")
         for reference in question["references"]:
-            limit = reference["last_verse_number"]
-            if reference["matched_book_id"] is None or limit is None:
-                errors.append(f"참조 ID {reference['id']}의 책 또는 장이 존재하지 않습니다.")
-            elif not 1 <= reference["verse_start"] <= reference["verse_end"] <= limit:
-                errors.append(f"참조 ID {reference['id']}의 절 범위가 유효하지 않습니다.")
+            error = _reference_error(reference)
+            if error is not None:
+                errors.append(error)
         return errors
+
+
+def _reference_error(reference):
+    limit = reference["last_verse_number"]
+    if reference["matched_book_id"] is None or limit is None:
+        return f"참조 ID {reference['id']}의 책 또는 장이 존재하지 않습니다."
+    if not 1 <= reference["verse_start"] <= reference["verse_end"] <= limit:
+        return f"참조 ID {reference['id']}의 절 범위가 유효하지 않습니다."
+    return None

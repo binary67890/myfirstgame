@@ -191,17 +191,29 @@ last_verse_number는 장의 마지막 절 번호를 저장한다. 생략 절이 
 
 생성 및 수정 일시는 UTC 기준으로 관리하는 것을 기본으로 하며, 수정 일시는 프로그램에서 갱신한다.
 
-향후 상태 전환 기능은 다음 규칙을 적용한다.
+Repository의 상태 전환 API는 다음 규칙을 적용한다.
 
-| 시작 상태 | 다음 상태 | 작업 |
-|---|---|---|
-| draft | reviewed | 사람이 검토 완료를 명시적으로 확인 |
-| draft | published | 사람이 검토 완료와 공개 승인을 함께 명시적으로 확인 |
-| reviewed | published | 사람이 공개 승인을 명시적으로 확인 |
-| reviewed | draft | 검토 취소 |
-| published | reviewed | 공개 취소 |
+| API | 시작 상태 | 다음 상태 | 필요한 확인 |
+|---|---|---|---|
+| `mark_reviewed()` | draft | reviewed | `review_confirmed=True` |
+| `review_and_publish_question()` | draft | published | `review_confirmed=True`와 `publish_confirmed=True` |
+| `publish_question()` | reviewed | published | `publish_confirmed=True` |
+| `cancel_review()` | reviewed | draft | API 호출로 검토 취소를 요청 |
+| `unpublish_question()` | published | reviewed | API 호출로 공개 취소를 요청 |
 
-reviewed 또는 published 문제의 내용이 실제로 바뀌면 draft로 복귀한다. 문제 내용과 상태 변경은 같은 트랜잭션에서 처리한다. 상태 전환과 문제 수정에 따른 draft 복귀는 향후 구현한다.
+모든 전환에 문제 ID와 `expected_snapshot`이 필요하다. 검토·공개 확인에는 bool 타입의 `True`만 허용한다. 취소는 내용이 불완전한 문제에도 적용할 수 있다. 동일한 상태로의 전환과 표에 없는 전환은 거부한다.
+
+향후 문제 수정 기능에서는 reviewed 또는 published 문제의 내용이 바뀌면 draft로 복귀한다. 문제 내용과 상태 초기화는 같은 트랜잭션에서 처리한다.
+
+### 6.4 검토 스냅샷과 상태 갱신
+
+`get_review_snapshot(question_id)`는 한 읽기 트랜잭션에서 문제, 난이도, 힌트와 해설, 상태, 생성·수정 시각, 예외 사유를 읽는다. 선택지의 내용·순서·정답 표시, 모든 참조의 장절·대표 여부·범위 유효성, 참조하는 책의 메타데이터와 장의 마지막 절 번호도 포함한다. 결과는 중첩된 불변 명명 튜플이며, 문제 ID가 없으면 `None`을 반환한다.
+
+상태 전환은 하나의 쓰기 연결에서 `BEGIN IMMEDIATE`로 시작한다. 현재 데이터를 다시 읽어 요청한 스냅샷과 비교한 뒤, 허용 전환 및 확인 여부를 검사한다. 검토 완료와 공개 승인, 동시 승인에는 공통 검증을 적용한다. 문제 ID와 시작 상태를 조건으로 상태 및 UTC `updated_at`만 갱신한다. 변경된 행이 정확히 하나이면 커밋하고, 실패하면 롤백한다.
+
+전환에 성공하면 `None`을 반환한다. 잘못된 ID나 스냅샷 인자는 `ValueError`, 없는 문제는 `QuestionNotFoundError`로 구분한다. 스냅샷 불일치, 금지된 전환, 확인 누락에는 각각 `StaleReviewSnapshotError`, `InvalidReviewTransitionError`, `ReviewConfirmationError`를 발생시킨다. 데이터 검증 실패의 세부 사유는 `ReviewValidationError.errors`에서 확인할 수 있다. 잠금 등 SQLite 오류는 호출자에게 그대로 전달한다.
+
+스냅샷은 수정 시각과 함께 전체 검토 대상 값을 비교한다. 중간에 변경됐다가 비교 대상 값이 모두 이전과 동일하게 돌아온 경우에는 그 변경 이력을 감지하지 못할 수 있다. 관리자 인증, 권한 관리, 검토·승인 이력 기록은 아직 구현하지 않았다.
 
 ---
 
@@ -335,7 +347,7 @@ SQLite STRICT와 함께 Python에서 입력값의 원래 자료형과 허용 범
 
 현재 Repository는 `validate_for_review(question_id)`로 위 조건의 실패 이유를 함께 반환하며, ID가 없으면 `None`을 반환한다. `list_published_questions()`는 published 상태이면서 같은 조건을 모두 통과한 문제만 반환한다. 두 기능은 한 읽기 트랜잭션에서 검증하고 DB 오류를 호출자에게 전달한다. 초안 등록에 적용하는 검증은 기존 정책을 유지한다.
 
-자동 검증은 데이터의 형식과 참조 범위를 확인한다. 성경적 정확성이나 참조와 예외 사유의 타당성은 사람이 검토한다. 검토·공개 상태 전환, 화면에서 확인한 내용과 최신 데이터의 스냅샷 비교, 내용 수정 시 draft 복귀, 관리자 권한 확인과 승인 이력은 향후 구현한다.
+자동 검증은 데이터의 형식과 참조 범위를 확인한다. 성경적 정확성이나 참조와 예외 사유의 타당성은 사람이 검토한다. Repository의 상태 전환은 이 공통 검증을 사용한다.
 
 ---
 

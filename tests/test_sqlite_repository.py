@@ -6,6 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import quiz_repository
 from quiz_repository import QuizRepository
@@ -268,6 +269,229 @@ class QuizRepositoryTests(unittest.TestCase):
                           lambda: repository.validate_for_review(question_id)):
             with self.assertRaisesRegex(sqlite3.OperationalError, "reference_exception_reason"):
                 operation()
+
+    def test_review_snapshot_is_complete_immutable_and_independent(self):
+        question_id = self.add_reviewable_question(hint="힌트")
+        self.add_test_reference(question_id)
+        original = self.database.read_bytes()
+        snapshot = self.repository.get_review_snapshot(question_id)
+        self.assertEqual(snapshot, self.repository.get_review_snapshot(question_id))
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertEqual((snapshot.id, snapshot.question, snapshot.difficulty, snapshot.hint,
+                          snapshot.explanation, snapshot.review_status),
+                         (question_id, "테스트 문제", "초급", "힌트", "해설", "draft"))
+        self.assertTrue(snapshot.created_at)
+        self.assertTrue(snapshot.updated_at)
+        self.assertEqual(snapshot.reference_exception_reason, "테스트용 예외 사유")
+        self.assertEqual(
+            [(row.choice_text, row.display_order, row.is_correct) for row in snapshot.choices],
+            [("첫째", 1, 0), ("둘째", 2, 1), ("셋째", 3, 0), ("넷째", 4, 0)],
+        )
+        reference, = snapshot.references
+        self.assertEqual(
+            (reference.book_id, reference.chapter_number, reference.verse_start, reference.verse_end,
+             reference.is_primary, reference.book_name, reference.last_verse_number, reference.valid),
+            (1, 1, 1, 10, 0, "테스트 책", 10, True),
+        )
+        for item, field in ((snapshot, "question"), (snapshot.choices[0], "choice_text"),
+                            (reference, "book_name")):
+            with self.subTest(field=field), self.assertRaises(AttributeError):
+                setattr(item, field, "변경")
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("UPDATE questions SET question = '변경된 문제' WHERE id = ?", (question_id,))
+        self.assertEqual(snapshot.question, "테스트 문제")
+        self.assertEqual(self.repository.get_review_snapshot(question_id).question, "변경된 문제")
+
+    def test_all_allowed_transitions_preserve_content_and_update_public_list(self):
+        question_id = self.add_reviewable_question()
+        self.add_test_reference(question_id)
+        for method, target, confirmations in (
+            (self.repository.mark_reviewed, "reviewed", {"review_confirmed": True}),
+            (self.repository.publish_question, "published", {"publish_confirmed": True}),
+            (self.repository.unpublish_question, "reviewed", {}),
+            (self.repository.cancel_review, "draft", {}),
+            (self.repository.review_and_publish_question, "published",
+             {"review_confirmed": True, "publish_confirmed": True}),
+        ):
+            with self.subTest(method=method.__name__):
+                before = self.repository.get_review_snapshot(question_id)
+                self.assertIsNone(method(question_id, before, **confirmations))
+                after = self.repository.get_review_snapshot(question_id)
+                self.assertNotEqual(after.updated_at, before.updated_at)
+                self.assertEqual(after, before._replace(review_status=target, updated_at=after.updated_at))
+                expected = [question_id] if target == "published" else []
+                self.assertEqual([item["id"] for item in self.repository.list_published_questions()], expected)
+
+    def test_invalid_and_same_state_transitions_leave_database_unchanged(self):
+        question_id = self.add_reviewable_question()
+        snapshot = self.repository.get_review_snapshot(question_id)
+        before = self.database.read_bytes()
+        for method, confirmations in (
+            (self.repository.publish_question, {"publish_confirmed": True}),
+            (self.repository.cancel_review, {}),
+            (self.repository.unpublish_question, {}),
+        ):
+            with self.subTest(method=method.__name__), self.assertRaises(
+                quiz_repository.InvalidReviewTransitionError
+            ):
+                method(question_id, snapshot, **confirmations)
+        self.assertEqual(self.database.read_bytes(), before)
+        self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+        reviewed = self.repository.get_review_snapshot(question_id)
+        before = self.database.read_bytes()
+        with self.assertRaises(quiz_repository.InvalidReviewTransitionError):
+            self.repository.mark_reviewed(question_id, reviewed, review_confirmed=True)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_confirmation_requires_actual_true_for_each_requested_action(self):
+        question_id = self.add_reviewable_question()
+        draft = self.repository.get_review_snapshot(question_id)
+        cases = (
+            (self.repository.mark_reviewed, {}, "검토"),
+            (self.repository.review_and_publish_question, {"review_confirmed": True}, "공개"),
+            (self.repository.review_and_publish_question, {"publish_confirmed": True}, "검토"),
+        )
+        for operation, arguments, message in cases:
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(
+                quiz_repository.ReviewConfirmationError, message
+            ):
+                operation(question_id, draft, **arguments)
+        for invalid in (False, 1, "True", None):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(quiz_repository.ReviewConfirmationError, "검토"):
+                    self.repository.mark_reviewed(question_id, draft, review_confirmed=invalid)
+                with self.assertRaisesRegex(quiz_repository.ReviewConfirmationError, "공개"):
+                    self.repository.review_and_publish_question(
+                        question_id, draft, review_confirmed=True, publish_confirmed=invalid,
+                    )
+        self.assertEqual(self.repository.get_review_snapshot(question_id), draft)
+        self.repository.mark_reviewed(question_id, draft, review_confirmed=True)
+        reviewed = self.repository.get_review_snapshot(question_id)
+        for arguments in ({}, {"publish_confirmed": False}, {"publish_confirmed": 1}):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(
+                quiz_repository.ReviewConfirmationError, "공개"
+            ):
+                self.repository.publish_question(question_id, reviewed, **arguments)
+        self.assertEqual(self.repository.get_review_snapshot(question_id), reviewed)
+
+    def test_snapshot_and_transition_handle_invalid_and_missing_ids(self):
+        question_id = self.add_reviewable_question()
+        snapshot = self.repository.get_review_snapshot(question_id)
+        for invalid in (True, "1", 2**63):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self.repository.get_review_snapshot(invalid)
+                with self.assertRaises(ValueError):
+                    self.repository.mark_reviewed(invalid, snapshot, review_confirmed=True)
+        for invalid in (None, tuple(snapshot), snapshot._replace(id=999)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "스냅샷"):
+                self.repository.mark_reviewed(question_id, invalid, review_confirmed=True)
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("DELETE FROM questions WHERE id = ?", (question_id,))
+        self.assertIsNone(self.repository.get_review_snapshot(question_id))
+        with self.assertRaises(quiz_repository.QuestionNotFoundError):
+            self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+
+    def test_transition_rejects_stale_content_without_relying_on_timestamp(self):
+        question_id = self.add_reviewable_question()
+        self.add_test_reference(question_id)
+        for statements in (
+            ("UPDATE questions SET question = '개정 문제'",),
+            ("UPDATE choices SET choice_text = '개정 선택지' WHERE display_order = 4",),
+            ("UPDATE choices SET is_correct = 0 WHERE is_correct = 1",
+             "UPDATE choices SET is_correct = 1 WHERE display_order = 3"),
+            ("UPDATE question_references SET verse_end = 9, is_primary = 1",),
+            ("UPDATE questions SET reference_exception_reason = '개정 사유'",),
+            ("UPDATE bible_chapters SET last_verse_number = 11",),
+            ("UPDATE bible_books SET name = '개정 책 이름'",),
+            ("UPDATE questions SET review_status = 'reviewed'",),
+        ):
+            with self.subTest(statements=statements):
+                snapshot = self.repository.get_review_snapshot(question_id)
+                with closing(self.repository._connect()) as connection, connection:
+                    for sql in statements:
+                        connection.execute(sql)
+                current = self.repository.get_review_snapshot(question_id)
+                self.assertEqual(snapshot.updated_at, current.updated_at)
+                before = self.database.read_bytes()
+                with self.assertRaises(quiz_repository.StaleReviewSnapshotError):
+                    self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+                self.assertEqual(self.database.read_bytes(), before)
+
+    def test_incomplete_questions_cannot_be_approved_but_can_be_withdrawn(self):
+        question_id = self.add_question()
+        draft = self.repository.get_review_snapshot(question_id)
+        for operation, arguments in (
+            (self.repository.mark_reviewed, {"review_confirmed": True}),
+            (self.repository.review_and_publish_question,
+             {"review_confirmed": True, "publish_confirmed": True}),
+        ):
+            with self.subTest(operation=operation.__name__), self.assertRaises(
+                quiz_repository.ReviewValidationError
+            ) as caught:
+                operation(question_id, draft, **arguments)
+            expected = self.repository.validate_for_review(question_id)["errors"]
+            self.assertEqual(caught.exception.errors, tuple(expected))
+            self.assertEqual(self.repository.get_review_snapshot(question_id), draft)
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("UPDATE questions SET review_status = 'published' WHERE id = ?", (question_id,))
+        published = self.repository.get_review_snapshot(question_id)
+        self.repository.unpublish_question(question_id, published)
+        reviewed = self.repository.get_review_snapshot(question_id)
+        self.assertEqual(reviewed.review_status, "reviewed")
+        with self.assertRaises(quiz_repository.ReviewValidationError):
+            self.repository.publish_question(question_id, reviewed, publish_confirmed=True)
+        self.assertEqual(self.repository.get_review_snapshot(question_id), reviewed)
+        self.repository.cancel_review(question_id, reviewed)
+        self.assertEqual(self.repository.get_review_snapshot(question_id).review_status, "draft")
+
+    def test_transition_surfaces_another_connections_write_lock(self):
+        question_id = self.add_reviewable_question()
+        snapshot = self.repository.get_review_snapshot(question_id)
+        original = self.database.read_bytes()
+        with closing(self.repository._connect()) as blocker, blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            contender = self.repository._connect()
+            contender.execute("PRAGMA busy_timeout = 0")
+            with patch.object(self.repository, "_connect", return_value=contender):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertEqual(self.repository.get_review_snapshot(question_id), snapshot)
+        self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+
+    def test_transition_rolls_back_after_update_trigger_failure(self):
+        question_id = self.add_reviewable_question()
+        snapshot = self.repository.get_review_snapshot(question_id)
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("""
+                CREATE TRIGGER test_fail_status_update
+                AFTER UPDATE OF review_status ON questions
+                BEGIN
+                    SELECT RAISE(FAIL, 'test error after update');
+                END
+            """)
+        original = self.database.read_bytes()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "test error after update"):
+            self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertEqual(self.repository.get_review_snapshot(question_id), snapshot)
+
+    def test_transition_rejects_update_that_changes_no_rows(self):
+        question_id = self.add_reviewable_question()
+        snapshot = self.repository.get_review_snapshot(question_id)
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("""
+                CREATE TRIGGER test_ignore_status_update
+                BEFORE UPDATE OF review_status ON questions
+                BEGIN
+                    SELECT RAISE(IGNORE);
+                END
+            """)
+        original = self.database.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "정확히 한 개"):
+            self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+        self.assertEqual(self.database.read_bytes(), original)
 
     def test_rejects_incorrect_choice_count_and_container(self):
         for choices in ([], self.choices[:3], self.choices + ["다섯째"], "1234"):
