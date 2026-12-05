@@ -27,6 +27,34 @@ class QuizRepositoryTests(unittest.TestCase):
         values.update(overrides)
         return self.repository.add_question(**values)
 
+    def add_reviewable_question(self, *, reason="테스트용 예외 사유", **overrides):
+        question_id = self.add_question(**{"difficulty": "초급", "explanation": "해설", **overrides})
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE questions SET reference_exception_reason = ? WHERE id = ?",
+                (reason, question_id),
+            )
+        return question_id
+
+    def add_test_reference(self, question_id):
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO bible_books VALUES (1, '테스트 책', '테', '구약', '분류', 1)"
+            )
+            connection.execute("INSERT OR IGNORE INTO bible_chapters VALUES (1, 1, 10)")
+            connection.execute(
+                """
+                INSERT INTO question_references (question_id, book_id, chapter_number, verse_start, verse_end)
+                VALUES (?, 1, 1, 1, 10)
+                """,
+                (question_id,),
+            )
+
+    def review_data(self, question_id):
+        with closing(self.repository._connect(read_only=True)) as connection, connection:
+            connection.execute("BEGIN")
+            return self.repository._select_question_data(connection, question_id=question_id)[0]
+
     def test_add_and_get_preserve_text_and_default_to_draft(self):
         choices = ["첫째", " 둘째's ", "셋째", "넷째"]
         question_id = self.add_question(
@@ -86,9 +114,9 @@ class QuizRepositoryTests(unittest.TestCase):
         self.assertEqual((result["answer_number"], result["answer"]), (3, "셋째"))
 
     def test_published_list_excludes_draft_and_reviewed_without_writes(self):
-        draft_id = self.add_question()
-        reviewed_id = self.add_question()
-        published_id = self.add_question()
+        draft_id = self.add_reviewable_question()
+        reviewed_id = self.add_reviewable_question()
+        published_id = self.add_reviewable_question()
         with closing(self.repository._connect()) as connection, connection:
             connection.executemany(
                 "UPDATE questions SET review_status = ? WHERE id = ?",
@@ -98,6 +126,8 @@ class QuizRepositoryTests(unittest.TestCase):
         self.assertEqual(
             [item["id"] for item in self.repository.list_published_questions()], [published_id]
         )
+        self.assertEqual(self.repository.list_published_questions(),
+                         [self.repository.get_question(published_id)])
         self.assertEqual(
             [item["id"] for item in self.repository.list_questions()],
             [draft_id, reviewed_id, published_id],
@@ -106,10 +136,11 @@ class QuizRepositoryTests(unittest.TestCase):
         self.assertEqual(self.database.read_bytes(), original)
 
     def test_published_list_excludes_incomplete_questions(self):
-        valid = self.add_question()
-        too_few = self.add_question()
-        no_answer = self.add_question()
-        multiple_answers = self.add_question()
+        valid = self.add_reviewable_question(reason=None)
+        self.add_test_reference(valid)
+        too_few = self.add_reviewable_question()
+        no_answer = self.add_reviewable_question()
+        multiple_answers = self.add_reviewable_question()
         with closing(self.repository._connect()) as connection, connection:
             cursor = connection.execute("INSERT INTO questions (question) VALUES ('선택지 없음')")
             no_choices = cursor.lastrowid
@@ -130,6 +161,113 @@ class QuizRepositoryTests(unittest.TestCase):
         self.assertEqual(self.repository.get_question(no_choices)["choices"], [])
         self.assertIsNone(self.repository.get_question(no_answer)["answer_number"])
         self.assertIsNone(self.repository.get_question(multiple_answers)["answer"])
+
+    def test_validate_for_review_accepts_reference_exception_or_both(self):
+        for reason, include_reference in ((None, True), ("예외 사유", False), ("예외 사유", True)):
+            with self.subTest(reason=reason, include_reference=include_reference):
+                question_id = self.add_reviewable_question(reason=reason)
+                if include_reference:
+                    self.add_test_reference(question_id)
+                original = self.database.read_bytes()
+                self.assertEqual(self.repository.validate_for_review(question_id),
+                                 {"valid": True, "errors": []})
+                self.assertEqual(self.database.read_bytes(), original)
+                detail = self.review_data(question_id)
+                self.assertTrue(detail["created_at"])
+                self.assertTrue(detail["updated_at"])
+                if include_reference:
+                    self.assertEqual(detail["references"][0]["is_primary"], 0)
+                    self.assertEqual(detail["references"][0]["last_verse_number"], 10)
+
+    def test_validate_for_review_distinguishes_missing_id_from_invalid_data(self):
+        self.assertIsNone(self.repository.validate_for_review(999))
+        with self.assertRaises(ValueError):
+            self.repository.validate_for_review(True)
+        question_id = self.add_question(explanation=" \u3000")
+        original = self.database.read_bytes()
+        result = self.repository.validate_for_review(question_id)
+        self.assertFalse(result["valid"])
+        self.assertEqual(len(result["errors"]), 3)
+        for field in ("난이도", "정답 해설", "성경 참조 구절"):
+            self.assertTrue(any(field in error for error in result["errors"]), result)
+        self.assertEqual(self.database.read_bytes(), original)
+
+    def test_review_errors_report_each_required_condition(self):
+        question_id = self.add_reviewable_question()
+        detail = self.review_data(question_id)
+        choices = [dict(row) for row in detail["choices"]]
+        for changes, message in (
+            ({"question": " \u3000"}, "문제 내용"),
+            ({"choices": choices[:3]}, "정확히 4개"),
+            ({"choices": [*choices[:3], dict(choices[3], choice_text="\t")]}, "모든 선택지"),
+            ({"choices": [*choices[:3], dict(choices[3], choice_text=" 첫째 ")]}, "앞뒤 공백"),
+            ({"choices": [*choices[:3], dict(choices[3], display_order=5)]}, "선택지 순서"),
+            ({"choices": [dict(row, is_correct=0) for row in choices]}, "정답은 정확히 1개"),
+            ({"choices": [dict(row, is_correct=1) for row in choices]}, "정답은 정확히 1개"),
+            ({"difficulty": None}, "난이도"),
+            ({"difficulty": "기타"}, "난이도"),
+            ({"explanation": " \u3000"}, "정답 해설"),
+            ({"reference_exception_reason": None}, "성경 참조 구절"),
+        ):
+            with self.subTest(message=message, changes=changes):
+                errors = self.repository._review_errors(dict(detail, **changes))
+                self.assertTrue(any(message in error for error in errors), errors)
+
+    def test_review_rejects_any_invalid_reference_even_with_exception_reason(self):
+        question_id = self.add_reviewable_question()
+        self.add_test_reference(question_id)
+        detail = self.review_data(question_id)
+        valid = dict(detail["references"][0])
+        for changes, message in (
+            ({"matched_book_id": None}, "책 또는 장"),
+            ({"last_verse_number": None}, "책 또는 장"),
+            ({"verse_start": 0}, "절 범위"),
+            ({"verse_start": 3, "verse_end": 2}, "절 범위"),
+            ({"verse_end": 11}, "절 범위"),
+        ):
+            with self.subTest(changes=changes):
+                invalid = dict(valid, **changes)
+                errors = self.repository._review_errors(dict(detail, references=[valid, invalid]))
+                self.assertEqual(len(errors), 1)
+                self.assertIn(message, errors[0])
+
+        blank_reason = dict(detail, reference_exception_reason=" \u3000")
+        self.assertEqual(len(self.repository._review_errors(blank_reason)), 1)
+        self.assertIn("참조 예외 사유", self.repository._review_errors(blank_reason)[0])
+
+    def test_published_list_excludes_questions_that_fail_common_validation(self):
+        valid = self.add_reviewable_question()
+        no_reason_or_reference = self.add_reviewable_question(reason=None)
+        blank_explanation = self.add_reviewable_question(explanation=" \u3000")
+        no_difficulty = self.add_reviewable_question(difficulty=None)
+        duplicate_choice = self.add_reviewable_question()
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("UPDATE questions SET review_status = 'published'")
+            connection.execute(
+                "UPDATE choices SET choice_text = ? WHERE question_id = ? AND display_order = 4",
+                (" 첫째 ", duplicate_choice),
+            )
+        original = self.database.read_bytes()
+        self.assertEqual([item["id"] for item in self.repository.list_published_questions()], [valid])
+        for identifier in (no_reason_or_reference, blank_explanation, no_difficulty, duplicate_choice):
+            self.assertFalse(self.repository.validate_for_review(identifier)["valid"])
+            self.assertEqual(self.repository.get_question(identifier)["review_status"], "published")
+        self.assertEqual(self.database.read_bytes(), original)
+
+    def test_validation_and_published_list_propagate_database_errors(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            QuizRepository(self.root / "missing.db").validate_for_review(1)
+        old_path = self.root / "legacy.db"
+        legacy_schema = quiz_repository.ROOT / "database" / "versions" / "schema_v1.sql"
+        with closing(sqlite3.connect(old_path)) as connection:
+            connection.executescript(legacy_schema.read_text(encoding="utf-8"))
+        repository = QuizRepository(old_path)
+        question_id = repository.add_question("기존 문제", self.choices, 2)
+        self.assertEqual(repository.get_question(question_id)["answer"], "둘째")
+        for operation in (repository.list_published_questions,
+                          lambda: repository.validate_for_review(question_id)):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "reference_exception_reason"):
+                operation()
 
     def test_rejects_incorrect_choice_count_and_container(self):
         for choices in ([], self.choices[:3], self.choices + ["다섯째"], "1234"):
