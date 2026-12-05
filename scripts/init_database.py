@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATABASE = ROOT / "data" / "quiz.db"
 DEFAULT_SCHEMA = ROOT / "database" / "schema.sql"
+SCHEMA_VERSION = 2
 
 TABLES = {"bible_books", "bible_chapters", "questions", "choices", "question_references"}
 TRIGGERS = {
@@ -19,6 +20,19 @@ TRIGGERS = {
     "question_references_check_verse_end_update",
     "bible_chapters_preserve_reference_ranges",
 }
+
+
+def enable_foreign_keys(connection):
+    connection.execute("PRAGMA foreign_keys = ON")
+    if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
+        raise RuntimeError("외래키 검사를 활성화할 수 없습니다.")
+
+
+def verify_integrity(connection):
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise RuntimeError("외래키 무결성 검사에 실패했습니다.")
+    if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise RuntimeError("데이터베이스 무결성 검사에 실패했습니다.")
 
 
 def verify_database(connection):
@@ -30,18 +44,15 @@ def verify_database(connection):
         if {name for (name,) in rows} != expected:
             raise RuntimeError(f"스키마의 {object_type} 목록이 설계와 다릅니다.")
 
-    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        raise RuntimeError("외래키 무결성 검사에 실패했습니다.")
-    if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-        raise RuntimeError("데이터베이스 무결성 검사에 실패했습니다.")
+    if connection.execute("PRAGMA user_version").fetchone() != (SCHEMA_VERSION,):
+        raise RuntimeError(f"초기화 스키마 버전은 {SCHEMA_VERSION}이어야 합니다.")
+    verify_integrity(connection)
 
 
 def create_database(path, schema):
     """임시 DB에 스키마를 적용하고 검증이 끝나면 커밋한다."""
     with closing(sqlite3.connect(path)) as connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
-            raise RuntimeError("외래키 검사를 활성화할 수 없습니다.")
+        enable_foreign_keys(connection)
 
         # executescript() 안에서 트랜잭션을 시작한다.
         # 연결의 with 블록은 성공 시 커밋하고 예외 발생 시 롤백한다.

@@ -46,6 +46,7 @@ class InitializeDatabaseTests(unittest.TestCase):
             })
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone(), (2,))
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM bible_books").fetchone(), (0,))
 
     def test_preserves_existing_database(self):
@@ -58,10 +59,10 @@ class InitializeDatabaseTests(unittest.TestCase):
         self.assertEqual(self.database.read_bytes(), original)
 
     def test_concurrent_initialization_keeps_winner(self):
-        self.write_schema("PRAGMA user_version = 1;")
+        self.write_schema("PRAGMA application_id = 1;")
         other_schema = self.root / "other.sql"
         other_schema.write_text(
-            self.schema.read_text(encoding="utf-8") + "\nPRAGMA user_version = 2;",
+            self.schema.read_text(encoding="utf-8") + "\nPRAGMA application_id = 2;",
             encoding="utf-8",
         )
         barrier = Barrier(2)
@@ -80,7 +81,7 @@ class InitializeDatabaseTests(unittest.TestCase):
         self.assertEqual(results.count(True), 1)
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(
-                connection.execute("PRAGMA user_version").fetchone(),
+                connection.execute("PRAGMA application_id").fetchone(),
                 (results.index(True) + 1,),
             )
         self.assertEqual(list(self.database.parent.iterdir()), [self.database])

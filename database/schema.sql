@@ -1,4 +1,6 @@
 -- Enable PRAGMA foreign_keys = ON for each connection before starting a transaction.
+PRAGMA user_version = 2;
+
 CREATE TABLE bible_books (
     id INTEGER PRIMARY KEY CHECK (id BETWEEN 1 AND 66),
     name TEXT NOT NULL UNIQUE CHECK (
@@ -38,7 +40,12 @@ CREATE TABLE questions (
     review_status TEXT NOT NULL DEFAULT 'draft'
         CHECK (review_status IN ('draft', 'reviewed', 'published')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    reference_exception_reason TEXT CHECK (
+        trim(reference_exception_reason, char(9, 10, 11, 12, 13, 32, 133, 160, 5760,
+            8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201,
+            8202, 8232, 8233, 8239, 8287, 12288)) <> ''
+    )
 ) STRICT;
 
 CREATE TABLE choices (
