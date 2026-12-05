@@ -1,13 +1,15 @@
-import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 from streamlit.testing.v1.errors import AppTestError
 
-from quiz_game import QuizGame
+from quiz_repository import QuizRepository
+from scripts.init_database import initialize_database
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,37 +19,40 @@ class WebQuizTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.state_path = Path(temporary.name) / "state.json"
-        self.real_bytes = (ROOT / "state.json").read_bytes()
-        self.addCleanup(self.assert_state_unchanged)
+        self.database = Path(temporary.name) / "quiz.db"
+        self.assertTrue(initialize_database(self.database))
+        self.repository = QuizRepository(self.database)
+        original_init = QuizRepository.__init__
+        repository_patch = patch.object(
+            QuizRepository, "__init__", autospec=True,
+            side_effect=lambda repository: original_init(repository, self.database),
+        )
+        self.connect_repository = repository_patch.start()
+        self.addCleanup(repository_patch.stop)
         self.app = AppTest.from_file(str(ROOT / "app.py"))
-        self.quizzes = [
-            {
-                "question": f"테스트 문제 {number}",
-                "choices": ["첫째", "둘째", "셋째", "넷째"],
-                "answer": "둘째",
-                "answer_number": 2,
-                "hint": "두 번째 항목을 떠올려 보세요.",
-            }
-            for number in range(1, 3)
-        ]
-        self.write_quizzes(self.quizzes)
+        self.quizzes = [self.add_question(number) for number in range(1, 3)]
 
-    def assert_state_unchanged(self):
-        self.assertEqual((ROOT / "state.json").read_bytes(), self.real_bytes)
-
-    def write_quizzes(self, quizzes):
-        self.state_path.write_text(
-            json.dumps({"quizzes": quizzes}, ensure_ascii=False), encoding="utf-8"
+    def add_question(self, number, *, status="published", explanation=True):
+        question_id = self.repository.add_question(
+            f"테스트 문제 {number}", ["첫째", "둘째", "셋째", "넷째"], 2,
+            difficulty="초급", hint="두 번째 항목을 떠올려 보세요." if number == 1 else "　 ",
+            explanation=f"테스트 해설 {number}" if explanation else None,
+            reference_exception_reason="테스트용 예외 사유",
         )
+        if status == "reviewed":
+            snapshot = self.repository.get_review_snapshot(question_id)
+            self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+        elif status == "published" and explanation:
+            snapshot = self.repository.get_review_snapshot(question_id)
+            self.repository.review_and_publish_question(
+                question_id, snapshot, review_confirmed=True, publish_confirmed=True,
+            )
+        elif status == "published":
+            # 공개 상태만 가진 불완전한 레코드를 임시 DB에서 재현합니다.
+            with closing(sqlite3.connect(self.database)) as connection, connection:
+                connection.execute("UPDATE questions SET review_status = 'published' WHERE id = ?", (question_id,))
+        return self.repository.get_question(question_id)
 
-    def use_temporary_quizzes(self):
-        original_load = QuizGame.load_quizzes
-        return patch.object(
-            QuizGame, "load_quizzes",
-            autospec=True,
-            side_effect=lambda _game: original_load(QuizGame(self.state_path)),
-        )
 
     def click(self, key):
         self.app.button(key=key).click().run()
@@ -76,9 +81,11 @@ class WebQuizTests(unittest.TestCase):
         self.assertEqual(self.app.button(key="start").label, "퀴즈 시작")
         self.assertEqual(len(self.app.radio), 0)
 
-    def test_all_real_questions_appear_once_and_order_stays_fixed(self):
-        expected = list(reversed(json.loads(self.real_bytes)["quizzes"]))
-        self.assertEqual(len(expected), 11)
+    def test_only_eligible_published_questions_appear_once_in_shuffled_order(self):
+        self.add_question(3, status="draft")
+        self.add_question(4, status="reviewed")
+        self.add_question(5, explanation=False)
+        expected = list(reversed(self.quizzes))
         self.app.run()
         with patch("random.shuffle", side_effect=lambda items: items.reverse()) as shuffle:
             self.click("start")
@@ -92,19 +99,18 @@ class WebQuizTests(unittest.TestCase):
             shuffle.assert_called_once()
 
         self.assertEqual(self.app.header[0].value, "퀴즈를 모두 풀었어요!")
-        self.assertEqual(self.app.markdown[-1].value, "11문제 중 11문제 정답")
+        self.assertEqual(self.app.markdown[-1].value, "2문제 중 2문제 정답")
+        self.connect_repository.assert_called_once()
         self.assertEqual(len(self.app.radio), 0)
 
     def test_feedback_hint_submission_reset_and_restart(self):
-        temporary_bytes = self.state_path.read_bytes()
-        with (
-            self.use_temporary_quizzes() as load,
-            patch("random.shuffle") as shuffle,
-        ):
+        temporary_bytes = self.database.read_bytes()
+        with patch("random.shuffle") as shuffle:
             self.app.run()
             self.click("start")
             self.assert_problem(self.quizzes[0], 1, 2)
             self.assertNotIn("next", [button.key for button in self.app.button])
+            self.assertEqual(len(self.app.info), 0)
             self.click("confirm")
             self.assertIn("먼저 정답을 선택", self.app.info[0].value)
             self.click("hint")
@@ -113,6 +119,7 @@ class WebQuizTests(unittest.TestCase):
             self.assertIn(self.quizzes[0]["hint"], self.app.info[0].value)
             self.click("confirm")
             self.assertIn("정답입니다", self.app.success[0].value)
+            self.assertIn("정답 해설: 테스트 해설 1", [item.value for item in self.app.info])
             self.assertEqual(self.app.radio[0].value, 2)
             self.assertTrue(self.app.radio[0].disabled)
             self.assertTrue(self.app.button(key="confirm").disabled)
@@ -127,9 +134,12 @@ class WebQuizTests(unittest.TestCase):
             self.assertEqual(len(self.app.info), 0)
             self.assertEqual(len(self.app.success), 0)
             self.assertFalse(self.app.button(key="confirm").disabled)
+            self.click("hint")
+            self.assertIn("힌트가 없습니다", self.app.info[0].value)
             self.select(1)
             self.click("confirm")
-            self.assertIn("정답은 ‘둘째’입니다", self.app.info[0].value)
+            self.assertTrue(any("정답은 ‘둘째’입니다" in item.value for item in self.app.info))
+            self.assertIn("정답 해설: 테스트 해설 2", [item.value for item in self.app.info])
             self.assertEqual(self.app.session_state["game"]["correct_count"], 1)
             self.assertEqual(self.app.button(key="next").label, "결과 보기")
             self.click("next")
@@ -139,35 +149,65 @@ class WebQuizTests(unittest.TestCase):
             self.click("restart")
             self.assert_problem(self.quizzes[0], 1, 2)
             self.assertEqual(self.app.session_state["game"]["correct_count"], 0)
-            self.assertEqual(load.call_count, 2)
+            self.assertEqual(self.connect_repository.call_count, 2)
             self.assertEqual(shuffle.call_count, 2)
-        self.assertEqual(self.state_path.read_bytes(), temporary_bytes)
+        self.assertEqual(self.database.read_bytes(), temporary_bytes)
 
     def test_data_errors_show_messages_and_allow_retry(self):
         self.app.run()
-        datasets = [
-            (None, "문제 파일(state.json)을 찾을 수 없습니다"),
-            ("{broken", "퀴즈 데이터를 불러올 수 없습니다"),
-            ('{"quizzes": []}', "퀴즈 데이터를 불러올 수 없습니다"),
-            (
-                json.dumps({"quizzes": self.quizzes + [{"question": "누구?", "answer": "바울"}]}),
-                "웹 퀴즈는 객관식 문제만 지원합니다",
-            ),
-        ]
-        with self.use_temporary_quizzes():
-            for payload, message in datasets:
-                with self.subTest(message=message):
-                    if payload is None:
-                        self.state_path.unlink()
-                    else:
-                        self.state_path.write_text(payload, encoding="utf-8")
-                    self.click("start")
-                    self.assertIn(message, self.app.error[0].value)
-                    self.assertEqual(len(self.app.radio), 0)
-            self.write_quizzes(self.quizzes)
+        backup = self.database.read_bytes()
+        self.database.unlink()
+        self.click("start")
+        self.assertIn("데이터베이스 파일을 찾을 수 없습니다", self.app.error[0].value)
+        self.assertFalse(self.database.exists())
+        self.assertEqual(len(self.app.radio), 0)
+        self.database.write_bytes(b"invalid database")
+        self.click("start")
+        self.assertIn("데이터베이스를 읽을 수 없습니다", self.app.error[0].value)
+        self.assertEqual(len(self.app.radio), 0)
+        self.database.write_bytes(backup)
+        self.click("start")
+        self.assertEqual(len(self.app.error), 0)
+        self.assertEqual(len(self.app.radio), 1)
+
+    def test_no_published_questions_shows_notice_and_allows_retry(self):
+        for item in self.quizzes:
+            snapshot = self.repository.get_review_snapshot(item["id"])
+            self.repository.unpublish_question(item["id"], snapshot)
+        self.add_question(3, status="draft")
+        self.app.run()
+        self.click("start")
+        self.assertEqual(self.app.info[0].value,
+                         "아직 공개된 성경 퀴즈가 없습니다. 문제를 준비하고 있습니다.")
+        self.assertEqual(len(self.app.error), 0)
+        self.assertEqual(len(self.app.radio), 0)
+        new_question = self.add_question(4)
+        self.click("start")
+        self.assert_problem(new_question, 1, 1)
+        self.assertEqual(len(self.app.info), 0)
+
+    def test_game_uses_original_questions_until_restart(self):
+        self.app.run()
+        with patch("random.shuffle"):
             self.click("start")
-            self.assertEqual(len(self.app.error), 0)
-            self.assertEqual(len(self.app.radio), 1)
+            snapshot = self.repository.get_review_snapshot(self.quizzes[1]["id"])
+            self.repository.unpublish_question(snapshot.id, snapshot)
+            new_question = self.add_question(3)
+            self.select(2)
+            self.click("confirm")
+            self.click("next")
+            self.assert_problem(self.quizzes[1], 2, 2)
+            self.select(2)
+            self.click("confirm")
+            self.assertIn("정답 해설: 테스트 해설 2", [item.value for item in self.app.info])
+            self.click("next")
+            self.click("restart")
+            self.assert_problem(self.quizzes[0], 1, 2)
+            self.select(2)
+            self.click("confirm")
+            self.click("next")
+            self.assert_problem(new_question, 2, 2)
+        self.assertEqual(self.connect_repository.call_count, 2)
 
 
 if __name__ == "__main__":

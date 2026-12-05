@@ -1,32 +1,33 @@
 import random
+import sqlite3
 
 import streamlit as st
 
 from quiz import Quiz
-from quiz_game import QuizGame
+from quiz_repository import QuizRepository
 
 
 def start_game():
     """문제를 읽고 새 게임의 시작 상태를 만듭니다."""
+    st.session_state.pop("start_error", None)
+    st.session_state.pop("start_notice", None)
+    repository = QuizRepository()
     try:
-        quizzes = QuizGame().load_quizzes()
-    except FileNotFoundError:
-        st.session_state.start_error = "문제 파일(state.json)을 찾을 수 없습니다."
-        return
-    except (OSError, ValueError):
+        if not repository.database_path.is_file():
+            st.session_state.start_error = "성경 퀴즈 데이터베이스 파일을 찾을 수 없습니다."
+            return
+        quizzes = repository.list_published_questions()
+    except (OSError, sqlite3.Error, RuntimeError):
         st.session_state.start_error = (
-            "퀴즈 데이터를 불러올 수 없습니다. 문제 파일의 내용과 형식을 확인해 주세요."
+            "성경 퀴즈 데이터베이스를 읽을 수 없습니다. 잠시 후 다시 시도해 주세요."
         )
         return
 
-    if any("choices" not in item for item in quizzes):
-        st.session_state.start_error = (
-            "문제 파일에 주관식 문제가 포함되어 있습니다. 웹 퀴즈는 객관식 문제만 지원합니다."
-        )
+    if not quizzes:
+        st.session_state.start_notice = "아직 공개된 성경 퀴즈가 없습니다. 문제를 준비하고 있습니다."
         return
 
     random.shuffle(quizzes)
-    st.session_state.pop("start_error", None)
     st.session_state.game = {
         "quizzes": quizzes,
         "position": 0,
@@ -82,7 +83,8 @@ def render_game():
         return
 
     item = quizzes[position]
-    quiz = Quiz(item["question"], item["choices"], item["answer_number"], item.get("hint"))
+    hint = (item["hint"] or "").strip() or None
+    quiz = Quiz(item["question"], item["choices"], item["answer_number"], hint)
     answer_key = f"answer_{position}"
     submitted = game["is_correct"] is not None
 
@@ -118,6 +120,7 @@ def render_game():
             correct_text = quiz.choices[quiz.answer - 1]
             st.info(f"괜찮아요. 함께 말씀을 떠올려 봐요. 정답은 ‘{correct_text}’입니다.")
 
+        st.info(f"정답 해설: {item['explanation']}")
         label = "결과 보기" if position + 1 == total else "다음 문제"
         st.button(label, key="next", on_click=next_question)
 
@@ -130,3 +133,5 @@ st.divider()
 render_game()
 if "start_error" in st.session_state:
     st.error(st.session_state.start_error)
+elif "start_notice" in st.session_state:
+    st.info(st.session_state.start_notice)
