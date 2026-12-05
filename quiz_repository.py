@@ -13,10 +13,19 @@ DEFAULT_DATABASE = ROOT / "data" / "quiz.db"
 DIFFICULTIES = ("초급", "중급", "고급")
 PUBLIC_FIELDS = ("id", "question", "difficulty", "hint", "explanation", "review_status")
 REVIEW_FIELDS = (*PUBLIC_FIELDS, "created_at", "updated_at", "reference_exception_reason")
+EDITABLE_FIELDS = ("question", "difficulty", "hint", "explanation", "reference_exception_reason")
 REVIEW_TRANSITIONS = {
     ("draft", "reviewed"), ("reviewed", "published"), ("draft", "published"),
     ("reviewed", "draft"), ("published", "reviewed"),
 }
+
+
+class ReferenceInput(NamedTuple):
+    book_id: int
+    chapter_number: int
+    verse_start: int
+    verse_end: int
+    is_primary: bool = False
 
 
 class ReviewChoice(NamedTuple):
@@ -58,7 +67,7 @@ class ReviewSnapshot(NamedTuple):
 
 
 class QuestionNotFoundError(LookupError):
-    """상태를 변경할 문제가 존재하지 않습니다."""
+    """변경할 문제가 존재하지 않습니다."""
 
 
 class StaleReviewSnapshotError(ValueError):
@@ -89,6 +98,28 @@ def _has_duplicate_choices(texts):
     return len({text.strip() for text in texts}) != len(texts)
 
 
+def _choice_values(choices, answer_number):
+    return tuple((text, order, int(order == answer_number)) for order, text in enumerate(choices, 1))
+
+
+def _edited_values(snapshot):
+    fields = tuple(getattr(snapshot, field) for field in EDITABLE_FIELDS)
+    choices = tuple((row.choice_text, row.display_order, row.is_correct) for row in snapshot.choices)
+    references = tuple(sorted(
+        (row.book_id, row.chapter_number, row.verse_start, row.verse_end, row.is_primary)
+        for row in snapshot.references
+    ))
+    return fields, choices, references
+
+
+def _updated_timestamp(previous):
+    now = datetime.now(timezone.utc)
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")
+    if timestamp == previous:
+        return (now + timedelta(microseconds=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
+    return timestamp
+
+
 class QuizRepository:
     def __init__(self, database_path: str | Path = DEFAULT_DATABASE) -> None:
         self.database_path = ROOT / Path(database_path)
@@ -117,18 +148,79 @@ class QuizRepository:
         difficulty: str | None = None,
         hint: str | None = None,
         explanation: str | None = None,
+        references: tuple[ReferenceInput, ...] | list[ReferenceInput] = (),
+        reference_exception_reason: str | None = None,
     ) -> int:
         """문제와 선택지 4개를 draft로 저장하고 문제 ID를 반환합니다."""
         self._validate_question(
             question, choices, answer_number, question_id=question_id,
             difficulty=difficulty, hint=hint, explanation=explanation,
         )
-        # 첫 INSERT에서 트랜잭션이 시작되고, with 블록이 커밋 또는 롤백합니다.
+        references = self._validate_reference_inputs(references, reference_exception_reason)
         with closing(self._connect()) as connection, connection:
-            return self._insert_question(
+            if references or reference_exception_reason is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                self._require_edit_schema(connection)
+                self._validate_reference_targets(connection, references)
+            saved_id = self._insert_question(
                 connection, question, choices, answer_number, question_id=question_id,
                 difficulty=difficulty, hint=hint, explanation=explanation,
+                reference_exception_reason=reference_exception_reason,
             )
+            if references:
+                self._insert_references(connection, saved_id, references)
+            return saved_id
+
+    @staticmethod
+    def _require_edit_schema(connection):
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != 2:
+            raise RuntimeError(
+                f"참조·예외 사유 등록과 문제 수정에는 스키마 버전 2가 필요합니다. 현재 버전 {version}. "
+                "버전 0 또는 1은 scripts/migrate_schema.py로 이전해 주세요."
+            )
+
+    @staticmethod
+    def _validate_reference_inputs(references, reason):
+        if reason is not None and not _is_nonblank_text(reason):
+            raise ValueError("참조 예외 사유는 비어 있지 않은 문자열이어야 합니다.")
+        if not isinstance(references, (list, tuple)):
+            raise ValueError("성경 참조는 ReferenceInput 목록 또는 튜플이어야 합니다.")
+        references = tuple(references)
+        ranges = set()
+        primary_count = 0
+        for position, reference in enumerate(references, 1):
+            if not isinstance(reference, ReferenceInput):
+                raise ValueError(f"참조 {position}번은 ReferenceInput이어야 합니다.")
+            book_range = reference[:4]
+            if any(type(value) is not int or not 1 <= value < 2**63 for value in book_range):
+                raise ValueError(f"참조 {position}번의 책·장·절은 SQLite 범위의 양의 정수여야 합니다.")
+            if type(reference.is_primary) is not bool:
+                raise ValueError(f"참조 {position}번의 대표 여부는 bool이어야 합니다.")
+            if book_range in ranges:
+                raise ValueError(f"참조 {position}번의 책·장·절 범위가 중복됩니다.")
+            ranges.add(book_range)
+            primary_count += reference.is_primary
+        if primary_count > 1:
+            raise ValueError("대표 참조는 한 개까지만 지정할 수 있습니다.")
+        return references
+
+    @staticmethod
+    def _validate_reference_targets(connection, references):
+        for position, reference in enumerate(references, 1):
+            chapter = connection.execute(
+                """
+                SELECT c.last_verse_number FROM bible_chapters AS c
+                JOIN bible_books AS b ON b.id = c.book_id
+                WHERE b.id = ? AND c.chapter_number = ?
+                """,
+                (reference.book_id, reference.chapter_number),
+            ).fetchone()
+            error = _reference_problem(
+                reference.verse_start, reference.verse_end, chapter[0] if chapter else None,
+            )
+            if error:
+                raise ValueError(f"참조 {position}번의 {error}")
 
     @staticmethod
     def _validate_question(
@@ -158,28 +250,41 @@ class QuizRepository:
     @staticmethod
     def _insert_question(
         connection, question, choices, answer_number, *, question_id=None,
-        difficulty=None, hint=None, explanation=None,
+        difficulty=None, hint=None, explanation=None, reference_exception_reason=None,
     ):
         """검증된 문제를 호출자가 관리하는 트랜잭션에 추가합니다."""
-        cursor = connection.execute(
-            """
-            INSERT INTO questions (id, question, difficulty, hint, explanation, review_status)
-            VALUES (?, ?, ?, ?, ?, 'draft')
-            """,
-            (question_id, question, difficulty, hint, explanation),
-        )
+        columns = "id, question, difficulty, hint, explanation, review_status"
+        placeholders = "?, ?, ?, ?, ?, 'draft'"
+        values = (question_id, question, difficulty, hint, explanation)
+        if reference_exception_reason is not None:
+            columns += ", reference_exception_reason"
+            placeholders += ", ?"
+            values += (reference_exception_reason,)
+        cursor = connection.execute(f"INSERT INTO questions ({columns}) VALUES ({placeholders})", values)
         saved_id = cursor.lastrowid
+        QuizRepository._insert_choices(connection, saved_id, _choice_values(choices, answer_number))
+        return saved_id
+
+    @staticmethod
+    def _insert_choices(connection, question_id, values):
         connection.executemany(
             """
-            INSERT INTO choices (question_id, choice_text, is_correct, display_order)
+            INSERT INTO choices (question_id, choice_text, display_order, is_correct)
             VALUES (?, ?, ?, ?)
             """,
-            [
-                (saved_id, text, int(order == answer_number), order)
-                for order, text in enumerate(choices, start=1)
-            ],
+            [(question_id, *choice) for choice in values],
         )
-        return saved_id
+
+    @staticmethod
+    def _insert_references(connection, question_id, references):
+        connection.executemany(
+            """
+            INSERT INTO question_references
+                (question_id, book_id, chapter_number, verse_start, verse_end, is_primary)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [(question_id, *reference) for reference in references],
+        )
 
     @staticmethod
     def _validate_question_id(question_id: int) -> None:
@@ -218,6 +323,70 @@ class QuizRepository:
             connection.execute("BEGIN")
             questions = self._select_question_data(connection, question_id=question_id)
             return self._review_snapshot(questions[0]) if questions else None
+
+    def update_question(
+        self, question_id: int, expected_snapshot: ReviewSnapshot, *,
+        question: str, choices: list[str], answer_number: int, difficulty: str | None,
+        hint: str | None, explanation: str | None,
+        references: tuple[ReferenceInput, ...] | list[ReferenceInput],
+        reference_exception_reason: str | None,
+    ) -> ReviewSnapshot:
+        """편집한 문제를 초안으로 저장하고 최종 스냅샷을 반환합니다."""
+        self._validate_snapshot_request(question_id, expected_snapshot)
+        self._validate_question(
+            question, choices, answer_number, difficulty=difficulty, hint=hint, explanation=explanation,
+        )
+        references = self._validate_reference_inputs(references, reference_exception_reason)
+        fields = (question, difficulty, hint, explanation, reference_exception_reason)
+        choice_values = _choice_values(choices, answer_number)
+        desired = (fields, choice_values, tuple(sorted(references)))
+
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_edit_schema(connection)
+            _, current = self._read_expected_question(connection, question_id, expected_snapshot)
+            self._validate_reference_targets(connection, references)
+            original = _edited_values(current)
+            if desired == original:
+                return current
+
+            updated_at = _updated_timestamp(current.updated_at)
+            cursor = connection.execute(
+                """
+                UPDATE questions
+                SET question = ?, difficulty = ?, hint = ?, explanation = ?,
+                    reference_exception_reason = ?, review_status = 'draft', updated_at = ?
+                WHERE id = ? AND review_status = ?
+                """,
+                (*fields, updated_at, question_id, current.review_status),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("수정한 문제 행이 정확히 한 개여야 합니다.")
+
+            choices_changed = choice_values != original[1]
+            references_changed = desired[2] != original[2]
+            if choices_changed:
+                connection.execute("DELETE FROM choices WHERE question_id = ?", (question_id,))
+                self._insert_choices(connection, question_id, choice_values)
+            if references_changed:
+                connection.execute("DELETE FROM question_references WHERE question_id = ?", (question_id,))
+                self._insert_references(connection, question_id, references)
+
+            saved = self._select_question_data(connection, question_id=question_id)
+            if not saved:
+                raise RuntimeError("수정 결과에서 문제를 찾을 수 없습니다.")
+            final = self._review_snapshot(saved[0])
+            if (
+                _edited_values(final) != desired
+                or final.review_status != "draft"
+                or final.created_at != current.created_at
+                or final.updated_at != updated_at
+                or (not choices_changed and final.choices != current.choices)
+                or (not references_changed and final.references != current.references)
+                or any(not reference.valid for reference in final.references)
+            ):
+                raise RuntimeError("저장된 문제 내용 또는 상태가 요청한 수정 결과와 다릅니다.")
+            return final
 
     def mark_reviewed(
         self, question_id: int, expected_snapshot: ReviewSnapshot, *, review_confirmed: bool = False,
@@ -258,19 +427,10 @@ class QuizRepository:
         self, question_id, expected_snapshot, source, target, *,
         review_confirmed=False, publish_confirmed=False,
     ):
-        self._validate_question_id(question_id)
-        if type(expected_snapshot) is not ReviewSnapshot or expected_snapshot.id != question_id:
-            raise ValueError("같은 문제의 검토용 스냅샷이 필요합니다.")
-
+        self._validate_snapshot_request(question_id, expected_snapshot)
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            questions = self._select_question_data(connection, question_id=question_id)
-            if not questions:
-                raise QuestionNotFoundError(f"문제 ID {question_id}가 존재하지 않습니다.")
-            question = questions[0]
-            current = self._review_snapshot(question)
-            if current != expected_snapshot:
-                raise StaleReviewSnapshotError("문제가 변경되었습니다. 최신 내용을 다시 확인해 주세요.")
+            question, current = self._read_expected_question(connection, question_id, expected_snapshot)
             if current.review_status != source or (source, target) not in REVIEW_TRANSITIONS:
                 raise InvalidReviewTransitionError(
                     f"현재 상태 {current.review_status}에서 요청한 {target} 전환은 허용되지 않습니다."
@@ -285,16 +445,27 @@ class QuizRepository:
                 if errors:
                     raise ReviewValidationError(errors)
 
-            now = datetime.now(timezone.utc)
-            updated_at = now.strftime("%Y-%m-%d %H:%M:%S.%f")
-            if updated_at == current.updated_at:
-                updated_at = (now + timedelta(microseconds=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
             cursor = connection.execute(
                 "UPDATE questions SET review_status = ?, updated_at = ? WHERE id = ? AND review_status = ?",
-                (target, updated_at, question_id, source),
+                (target, _updated_timestamp(current.updated_at), question_id, source),
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("상태를 변경한 문제 행이 정확히 한 개여야 합니다.")
+
+    def _validate_snapshot_request(self, question_id, expected_snapshot):
+        self._validate_question_id(question_id)
+        if type(expected_snapshot) is not ReviewSnapshot or expected_snapshot.id != question_id:
+            raise ValueError("같은 문제의 검토용 스냅샷이 필요합니다.")
+
+    def _read_expected_question(self, connection, question_id, expected_snapshot):
+        questions = self._select_question_data(connection, question_id=question_id)
+        if not questions:
+            raise QuestionNotFoundError(f"문제 ID {question_id}가 존재하지 않습니다.")
+        question = questions[0]
+        current = self._review_snapshot(question)
+        if current != expected_snapshot:
+            raise StaleReviewSnapshotError("문제가 변경되었습니다. 최신 내용을 다시 확인해 주세요.")
+        return question, current
 
     @staticmethod
     def _review_snapshot(question):
@@ -437,9 +608,16 @@ class QuizRepository:
 
 
 def _reference_error(reference):
-    limit = reference["last_verse_number"]
-    if reference["matched_book_id"] is None or limit is None:
-        return f"참조 ID {reference['id']}의 책 또는 장이 존재하지 않습니다."
-    if not 1 <= reference["verse_start"] <= reference["verse_end"] <= limit:
-        return f"참조 ID {reference['id']}의 절 범위가 유효하지 않습니다."
+    limit = reference["last_verse_number"] if reference["matched_book_id"] is not None else None
+    error = _reference_problem(reference["verse_start"], reference["verse_end"], limit)
+    if error:
+        return f"참조 ID {reference['id']}의 {error}"
+    return None
+
+
+def _reference_problem(start, end, limit):
+    if limit is None:
+        return "책 또는 장이 존재하지 않습니다."
+    if not 1 <= start <= end <= limit:
+        return "절 범위가 유효하지 않습니다."
     return None

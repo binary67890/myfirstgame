@@ -1,3 +1,4 @@
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -9,8 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import quiz_repository
-from quiz_repository import QuizRepository
+from quiz_repository import QuizRepository, ReferenceInput
 from scripts.init_database import initialize_database
+from scripts.migrate_state import migrate_state
 
 
 class QuizRepositoryTests(unittest.TestCase):
@@ -38,11 +40,8 @@ class QuizRepositoryTests(unittest.TestCase):
         return question_id
 
     def add_test_reference(self, question_id):
+        self.seed_reference_data()
         with closing(self.repository._connect()) as connection, connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO bible_books VALUES (1, '테스트 책', '테', '구약', '분류', 1)"
-            )
-            connection.execute("INSERT OR IGNORE INTO bible_chapters VALUES (1, 1, 10)")
             connection.execute(
                 """
                 INSERT INTO question_references (question_id, book_id, chapter_number, verse_start, verse_end)
@@ -50,6 +49,26 @@ class QuizRepositoryTests(unittest.TestCase):
                 """,
                 (question_id,),
             )
+
+    def seed_reference_data(self):
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO bible_books VALUES (1, '테스트 책', '테', '구약', '분류', 1)"
+            )
+            connection.execute("INSERT OR IGNORE INTO bible_chapters VALUES (1, 1, 10)")
+
+    def edit_fields(self, snapshot, **overrides):
+        fields = {name: getattr(snapshot, name) for name in (
+            "question", "difficulty", "hint", "explanation", "reference_exception_reason",
+        )}
+        fields.update(
+            choices=[choice.choice_text for choice in snapshot.choices],
+            answer_number=next(choice.display_order for choice in snapshot.choices if choice.is_correct),
+            references=[ReferenceInput(
+                ref.book_id, ref.chapter_number, ref.verse_start, ref.verse_end, bool(ref.is_primary),
+            ) for ref in snapshot.references],
+        )
+        return dict(fields, **overrides)
 
     def review_data(self, question_id):
         with closing(self.repository._connect(read_only=True)) as connection, connection:
@@ -73,6 +92,275 @@ class QuizRepositoryTests(unittest.TestCase):
             "explanation": " 해설 ",
             "review_status": "draft",
         })
+
+    def test_add_question_with_optional_references_and_reason(self):
+        self.seed_reference_data()
+        for refs, reason, identifier in (
+            ((), None, None),
+            ((ReferenceInput(1, 1, 1, 10),), None, 40),
+            ((ReferenceInput(1, 1, 2, 4, True),), " 사유 ", None),
+            ((), " 사유만 ", None),
+        ):
+            with self.subTest(refs=refs, reason=reason):
+                saved_id = self.add_question(
+                    question_id=identifier, references=refs, reference_exception_reason=reason,
+                )
+                if identifier is not None:
+                    self.assertEqual(saved_id, identifier)
+                snapshot = self.repository.get_review_snapshot(saved_id)
+                self.assertEqual(snapshot.review_status, "draft")
+                self.assertIsNone(snapshot.difficulty)
+                self.assertEqual(snapshot.reference_exception_reason, reason)
+                self.assertEqual(self.edit_fields(snapshot)["references"], list(refs))
+
+    def test_add_and_update_reject_invalid_reference_inputs(self):
+        self.seed_reference_data()
+        question_id = self.add_question()
+        original = self.repository.get_review_snapshot(question_id)
+        before = self.database.read_bytes()
+        for refs, reason, message in (
+            (None, None, "목록 또는 튜플"),
+            ([(1, 1, 1, 1)], None, "ReferenceInput"),
+            ([ReferenceInput(True, 1, 1, 1)], None, "양의 정수"),
+            ([ReferenceInput(1, "1", 1, 1)], None, "양의 정수"),
+            ([ReferenceInput(1, 1, 0, 1)], None, "양의 정수"),
+            ([ReferenceInput(1, 1, 1, 2**63)], None, "양의 정수"),
+            ([ReferenceInput(1, 1, 1, 1, 1)], None, "bool"),
+            ([ReferenceInput(1, 1, 1, 1), ReferenceInput(1, 1, 1, 1, True)], None, "중복"),
+            ([ReferenceInput(1, 1, 1, 1, True), ReferenceInput(1, 1, 2, 2, True)], None, "한 개"),
+            ([ReferenceInput(2, 1, 1, 1)], None, "책 또는 장"),
+            ([ReferenceInput(1, 2, 1, 1)], None, "책 또는 장"),
+            ([ReferenceInput(1, 1, 3, 2)], None, "절 범위"),
+            ([ReferenceInput(1, 1, 1, 11)], "예외 사유", "절 범위"),
+            ([], "\u3000\t", "예외 사유"),
+            ([], True, "예외 사유"),
+        ):
+            with self.subTest(refs=refs, reason=reason):
+                options = {"references": refs, "reference_exception_reason": reason}
+                with self.assertRaisesRegex(ValueError, message):
+                    self.add_question(**options)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.repository.update_question(question_id, original, **self.edit_fields(original, **options))
+                self.assertEqual(self.database.read_bytes(), before)
+
+    def test_extended_add_rolls_back_problem_and_choices_on_reference_failure(self):
+        self.seed_reference_data()
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("""
+                CREATE TRIGGER fail_reference_insert BEFORE INSERT ON question_references
+                WHEN NEW.verse_start = 2
+                BEGIN SELECT RAISE(ABORT, 'reference insert error'); END
+            """)
+        original = self.database.read_bytes()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "reference insert error"):
+            self.add_question(references=[ReferenceInput(1, 1, 1, 1), ReferenceInput(1, 1, 2, 2)])
+        self.assertEqual(self.database.read_bytes(), original)
+
+    def test_update_resets_reviewed_and_published_to_draft_and_allows_reapproval(self):
+        for status in ("draft", "reviewed", "published"):
+            with self.subTest(status=status):
+                question_id = self.add_reviewable_question()
+                snapshot = self.repository.get_review_snapshot(question_id)
+                if status == "reviewed":
+                    self.repository.mark_reviewed(question_id, snapshot, review_confirmed=True)
+                elif status == "published":
+                    self.repository.review_and_publish_question(
+                        question_id, snapshot, review_confirmed=True, publish_confirmed=True,
+                    )
+                    self.assertIn(question_id, [item["id"] for item in self.repository.list_published_questions()])
+                before = self.repository.get_review_snapshot(question_id)
+                after = self.repository.update_question(
+                    question_id, before, **self.edit_fields(before, explanation=" 새 해설 "),
+                )
+                self.assertEqual(after, before._replace(
+                    explanation=" 새 해설 ", review_status="draft", updated_at=after.updated_at,
+                ))
+                self.assertNotEqual(after.updated_at, before.updated_at)
+                self.assertEqual(after, self.repository.get_review_snapshot(question_id))
+                self.assertNotIn(question_id, [item["id"] for item in self.repository.list_published_questions()])
+                self.repository.review_and_publish_question(
+                    question_id, after, review_confirmed=True, publish_confirmed=True,
+                )
+                self.assertIn(question_id, [item["id"] for item in self.repository.list_published_questions()])
+
+    def test_update_reordered_references_is_noop_without_data_change_sql(self):
+        self.seed_reference_data()
+        refs = [ReferenceInput(1, 1, 1, 2), ReferenceInput(1, 1, 3, 4, True)]
+        identifier = self.add_question(difficulty="초급", explanation="해설", references=refs)
+        original = self.repository.get_review_snapshot(identifier)
+        self.repository.review_and_publish_question(
+            identifier, original, review_confirmed=True, publish_confirmed=True,
+        )
+        snapshot = self.repository.get_review_snapshot(identifier)
+        original_bytes = self.database.read_bytes()
+        statements = []
+        connection = self.repository._connect()
+        connection.set_trace_callback(statements.append)
+        with patch.object(self.repository, "_connect", return_value=connection):
+            after = self.repository.update_question(
+                identifier, snapshot, **self.edit_fields(snapshot, references=refs[::-1]),
+            )
+        self.assertEqual(after, snapshot)
+        self.assertTrue(any(sql == "BEGIN IMMEDIATE" for sql in statements))
+        self.assertFalse(any(sql.lstrip().upper().startswith(("UPDATE ", "INSERT ", "DELETE "))
+                             for sql in statements))
+        self.assertEqual(self.database.read_bytes(), original_bytes)
+
+    def test_update_replaces_only_changed_lists_and_can_clear_optional_values(self):
+        self.seed_reference_data()
+        refs = [ReferenceInput(1, 1, 1, 2, True), ReferenceInput(1, 1, 3, 4)]
+        identifier = self.add_question(
+            difficulty="초급", hint="힌트", explanation="해설", references=refs,
+            reference_exception_reason="사유",
+        )
+        initial = self.repository.get_review_snapshot(identifier)
+        whitespace = self.repository.update_question(
+            identifier, initial, **self.edit_fields(initial, question=" 테스트 문제 "),
+        )
+        self.assertEqual(whitespace.question, " 테스트 문제 ")
+        self.assertEqual(whitespace.choices, initial.choices)
+        self.assertEqual(whitespace.references, initial.references)
+        choices = list(reversed(self.choices))
+        reordered = self.repository.update_question(
+            identifier, whitespace, **self.edit_fields(whitespace, choices=choices, answer_number=1),
+        )
+        self.assertEqual(self.edit_fields(reordered)["choices"], choices)
+        self.assertEqual(self.repository.get_question(identifier)["answer"], "넷째")
+        self.assertEqual(reordered.references, whitespace.references)
+        new_refs = [ReferenceInput(1, 1, 3, 5, True), ReferenceInput(1, 1, 7, 8)]
+        changed_refs = self.repository.update_question(
+            identifier, reordered, **self.edit_fields(reordered, references=new_refs),
+        )
+        self.assertEqual(self.edit_fields(changed_refs)["references"], new_refs)
+        self.assertEqual(changed_refs.choices, reordered.choices)
+        cleared = self.repository.update_question(identifier, changed_refs, **self.edit_fields(
+            changed_refs, references=[], reference_exception_reason=None, difficulty=None,
+            hint=None, explanation=None,
+        ))
+        self.assertEqual((cleared.id, cleared.created_at), (initial.id, initial.created_at))
+        self.assertEqual(cleared.references, ())
+        self.assertEqual(cleared.choices, reordered.choices)
+        for field in ("difficulty", "hint", "explanation", "reference_exception_reason"):
+            self.assertIsNone(getattr(cleared, field))
+        self.assertEqual(cleared, self.repository.get_review_snapshot(identifier))
+
+    def test_update_rejects_wrong_missing_and_stale_requests(self):
+        identifier = self.add_question()
+        original = self.repository.get_review_snapshot(identifier)
+        fields = self.edit_fields(original)
+        with self.assertRaises(ValueError):
+            self.repository.update_question(identifier + 1, original, **fields)
+        with self.assertRaises(ValueError):
+            self.repository.update_question(True, original, **fields)
+        for field in fields:
+            with self.subTest(field=field), self.assertRaises(TypeError):
+                self.repository.update_question(identifier, original, **{
+                    key: value for key, value in fields.items() if key != field
+                })
+        updated = self.repository.update_question(identifier, original, **dict(fields, question="수정"))
+        with self.assertRaises(quiz_repository.StaleReviewSnapshotError):
+            self.repository.update_question(identifier, original, **fields)
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("DELETE FROM questions WHERE id = ?", (identifier,))
+        with self.assertRaises(quiz_repository.QuestionNotFoundError):
+            self.repository.update_question(identifier, updated, **fields)
+
+    def test_update_on_write_lock_preserves_state(self):
+        identifier = self.add_question()
+        snapshot = self.repository.get_review_snapshot(identifier)
+        before = self.database.read_bytes()
+        with closing(self.repository._connect()) as blocker, blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            contender = self.repository._connect()
+            contender.execute("PRAGMA busy_timeout = 0")
+            with patch.object(self.repository, "_connect", return_value=contender):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    self.repository.update_question(
+                        identifier, snapshot, **self.edit_fields(snapshot, question="변경"),
+                    )
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_update_rolls_back_both_lists_and_status_after_sql_failure(self):
+        self.seed_reference_data()
+        identifier = self.add_question(
+            difficulty="초급", explanation="해설", references=[ReferenceInput(1, 1, 1, 1)],
+        )
+        draft = self.repository.get_review_snapshot(identifier)
+        self.repository.review_and_publish_question(
+            identifier, draft, review_confirmed=True, publish_confirmed=True,
+        )
+        snapshot = self.repository.get_review_snapshot(identifier)
+        with closing(self.repository._connect()) as connection, connection:
+            connection.execute("""
+                CREATE TRIGGER fail_edit_reference BEFORE INSERT ON question_references
+                WHEN NEW.verse_start = 2
+                BEGIN SELECT RAISE(ABORT, 'edit reference error'); END
+            """)
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "edit reference error"):
+            self.repository.update_question(identifier, snapshot, **self.edit_fields(
+                snapshot, choices=list(reversed(self.choices)), references=[ReferenceInput(1, 1, 2, 2)],
+            ))
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertEqual(self.repository.get_review_snapshot(identifier), snapshot)
+
+    def test_update_rolls_back_on_row_count_or_saved_data_mismatch(self):
+        identifier = self.add_question()
+        snapshot = self.repository.get_review_snapshot(identifier)
+        for trigger, message in (
+            ("BEFORE UPDATE ON questions BEGIN SELECT RAISE(IGNORE); END", "정확히 한 개"),
+            ("AFTER UPDATE ON questions BEGIN UPDATE questions SET question = '다른 값' "
+             "WHERE id = NEW.id; END", "수정 결과와 다릅니다"),
+        ):
+            with self.subTest(trigger=trigger):
+                with closing(self.repository._connect()) as connection, connection:
+                    connection.execute(f"CREATE TRIGGER test_edit {trigger}")
+                before = self.database.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.repository.update_question(
+                        identifier, snapshot, **self.edit_fields(snapshot, question="변경"),
+                    )
+                self.assertEqual(self.database.read_bytes(), before)
+                with closing(self.repository._connect()) as connection, connection:
+                    connection.execute("DROP TRIGGER test_edit")
+
+    def test_legacy_registration_and_migration_work_and_new_editing_requires_v2(self):
+        path = self.root / "legacy.db"
+        legacy_schema = quiz_repository.ROOT / "database" / "versions" / "schema_v1.sql"
+        with closing(sqlite3.connect(path)) as connection:
+            connection.executescript(legacy_schema.read_text(encoding="utf-8"))
+        repository = QuizRepository(path)
+        self.assertEqual(repository.add_question("기존 문제", self.choices, 1, question_id=20), 20)
+        self.assertGreater(repository.add_question("자동 ID", self.choices, 2), 20)
+        source = self.root / "legacy.json"
+        source.write_text(json.dumps([{
+            "id": 3, "question": "이전 문제", "choices": self.choices, "answer_number": 1,
+            "answer": "첫째", "hint": None,
+        }]), encoding="utf-8")
+        self.assertEqual(migrate_state(source, path).inserted, 1)
+        snapshot = self.repository.get_review_snapshot(self.add_question(question_id=3))
+        before = path.read_bytes()
+        for options in ({"references": [ReferenceInput(1, 1, 1, 1)]},
+                        {"reference_exception_reason": "사유"}):
+            with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, "migrate_schema"):
+                repository.add_question("새 문제", self.choices, 1, **options)
+        with self.assertRaisesRegex(RuntimeError, "migrate_schema"):
+            repository.update_question(3, snapshot, **self.edit_fields(snapshot))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_json_reimport_preserves_reference_and_exception_metadata(self):
+        self.seed_reference_data()
+        identifier = self.add_question(
+            references=[ReferenceInput(1, 1, 1, 1)], reference_exception_reason="사유",
+        )
+        snapshot = self.repository.get_review_snapshot(identifier)
+        source = self.root / "reimport.json"
+        item = self.repository.get_question(identifier)
+        source.write_text(json.dumps([item]), encoding="utf-8")
+        before = self.database.read_bytes()
+        self.assertEqual(migrate_state(source, self.database).skipped, 1)
+        self.assertEqual(self.repository.get_review_snapshot(identifier), snapshot)
+        self.assertEqual(self.database.read_bytes(), before)
 
     def test_automatic_and_explicit_ids_and_missing_question(self):
         first = self.add_question()
