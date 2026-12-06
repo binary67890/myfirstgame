@@ -32,10 +32,10 @@ class WebQuizTests(unittest.TestCase):
         self.app = AppTest.from_file(str(ROOT / "app.py"))
         self.quizzes = [self.add_question(number) for number in range(1, 3)]
 
-    def add_question(self, number, *, status="published", explanation=True):
+    def add_question(self, number, *, status="published", explanation=True, difficulty="초급"):
         question_id = self.repository.add_question(
             f"테스트 문제 {number}", ["첫째", "둘째", "셋째", "넷째"], 2,
-            difficulty="초급", hint="두 번째 항목을 떠올려 보세요." if number == 1 else "　 ",
+            difficulty=difficulty, hint="두 번째 항목을 떠올려 보세요." if number == 1 else "　 ",
             explanation=f"테스트 해설 {number}" if explanation else None,
             reference_exception_reason="테스트용 예외 사유",
         )
@@ -85,7 +85,10 @@ class WebQuizTests(unittest.TestCase):
         self.add_question(3, status="draft")
         self.add_question(4, status="reviewed")
         self.add_question(5, explanation=False)
-        expected = list(reversed(self.quizzes))
+        expected = [
+            {**item, "choices": item["choices"][::-1], "answer_number": 3}
+            for item in reversed(self.quizzes)
+        ]
         self.app.run()
         with patch("random.shuffle", side_effect=lambda items: items.reverse()) as shuffle:
             self.click("start")
@@ -96,12 +99,44 @@ class WebQuizTests(unittest.TestCase):
                 self.click("confirm")
                 self.assertEqual(self.app.header[0].value, item["question"])
                 self.click("next")
-            shuffle.assert_called_once()
+            self.assertEqual(shuffle.call_count, 3)
 
         self.assertEqual(self.app.header[0].value, "퀴즈를 모두 풀었어요!")
         self.assertEqual(self.app.markdown[-1].value, "2문제 중 2문제 정답")
         self.connect_repository.assert_called_once()
         self.assertEqual(len(self.app.radio), 0)
+
+    def test_difficulty_selection_recovers_from_empty_pool_and_reports_shortfall(self):
+        intermediate = self.add_question(3, difficulty="중급")
+        self.add_question(4, difficulty="고급", status="draft")
+        self.app.run()
+        difficulty = self.app.selectbox(key="difficulty")
+        self.assertEqual(difficulty.options, ["전체", "초급", "중급", "고급"])
+        count = self.app.selectbox(key="question_count")
+        self.assertEqual(count.options, ["5문제", "10문제", "20문제"])
+        difficulty.select("고급").run()
+        self.click("start")
+        self.assertIn("공개된 고급 문제가 없어요", self.app.info[0].value)
+        self.assertEqual(len(self.app.radio), 0)
+
+        self.app.selectbox(key="difficulty").select("중급")
+        self.app.selectbox(key="question_count").select(20).run()
+        with patch("random.shuffle"):
+            self.click("start")
+        self.assert_problem(intermediate, 1, 1)
+        self.assertIn("20문제를 선택하셨지만, 공개된 1문제", self.app.warning[0].value)
+
+    def test_selected_count_limits_the_session(self):
+        for number in range(3, 12):
+            self.add_question(number)
+        self.app.run()
+        self.app.selectbox(key="difficulty").select("초급")
+        self.app.selectbox(key="question_count").select(10).run()
+        self.click("start")
+        quizzes = self.app.session_state["game"]["quizzes"]
+        self.assertEqual(len(quizzes), 10)
+        self.assertEqual(len({item["id"] for item in quizzes}), 10)
+        self.assertEqual(len(self.app.warning), 0)
 
     def test_feedback_hint_submission_reset_and_restart(self):
         temporary_bytes = self.database.read_bytes()
@@ -115,6 +150,7 @@ class WebQuizTests(unittest.TestCase):
             self.assertIn("먼저 정답을 선택", self.app.info[0].value)
             self.click("hint")
             self.assertIn(self.quizzes[0]["hint"], self.app.info[0].value)
+            self.assertEqual(self.app.radio[0].options[1], "2. 둘째")
             self.select(2)
             self.assertIn(self.quizzes[0]["hint"], self.app.info[0].value)
             self.click("confirm")
@@ -147,10 +183,11 @@ class WebQuizTests(unittest.TestCase):
             self.assertIn("감사해요", self.app.markdown[-2].value)
             self.assertEqual(self.app.markdown[-1].value, "2문제 중 1문제 정답")
             self.click("restart")
+            self.click("start")
             self.assert_problem(self.quizzes[0], 1, 2)
             self.assertEqual(self.app.session_state["game"]["correct_count"], 0)
             self.assertEqual(self.connect_repository.call_count, 2)
-            self.assertEqual(shuffle.call_count, 2)
+            self.assertEqual(shuffle.call_count, 6)
         self.assertEqual(self.database.read_bytes(), temporary_bytes)
 
     def test_data_errors_show_messages_and_allow_retry(self):
@@ -182,7 +219,8 @@ class WebQuizTests(unittest.TestCase):
         self.assertEqual(len(self.app.error), 0)
         self.assertEqual(len(self.app.radio), 0)
         new_question = self.add_question(4)
-        self.click("start")
+        with patch("random.shuffle"):
+            self.click("start")
         self.assert_problem(new_question, 1, 1)
         self.assertEqual(len(self.app.info), 0)
 
@@ -202,6 +240,7 @@ class WebQuizTests(unittest.TestCase):
             self.assertIn("정답 해설: 테스트 해설 2", [item.value for item in self.app.info])
             self.click("next")
             self.click("restart")
+            self.click("start")
             self.assert_problem(self.quizzes[0], 1, 2)
             self.select(2)
             self.click("confirm")
